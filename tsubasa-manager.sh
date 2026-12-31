@@ -7,8 +7,9 @@ run_manager() {
     local source_file="${BASH_SOURCE[0]:-}"
     case "${1:-menu}" in
         help|-h|--help)
-            echo '用法  ts [install|setup|export|mihomo [端口]|node [端口]|update|status|harden|rotate-key|uninstall]'
+            echo '用法  ts [install|setup|export|link|mihomo [端口]|node [端口]|update|status|harden|rotate-key|uninstall]'
             echo '先下载为文件，再运行 bash tsubasa-manager.sh install。已有安装用 setup 刷新脚本。'
+            echo 'link 生成 Tsubasa Desk 导入链接（含密码）'
             echo 'export 导出 TOML · mihomo 生成独立 YAML · node 生成节点片段（默认 SOCKS5 端口 10880）'
             return ;;
         mihomo|node) ;;
@@ -58,6 +59,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+from urllib.parse import quote, urlencode
 
 ROOT = Path('/opt/tsubasa-manager')
 SERVICE = 'tsubasa.service'
@@ -361,6 +363,17 @@ enabled = true
 
 [obfs]
 enabled = true'''
+
+def share_link(key, endpoint, name='Tsubasa'):
+    host, external, local, device = endpoint
+    require(re.fullmatch('[a-f0-9]{64}',key), '密码格式异常，未输出。')
+    require(0 < len(name) <= 48 and name.isprintable(), '名称须为 1–48 个可见字符。')
+    query = urlencode({'obfs':'tls', 'ip':f'10.9.0.{device}/24', 'local':local, 'fec':1})
+    return f'tsubasa://{key}@{host}:{external}?{query}#{quote(name, safe="")}'
+
+def show_link(link):
+    info('Tsubasa Desk  ·  复制整行到「导入链接」，内含密码，请勿分享。')
+    print(link, flush=True)
 
 def mihomo(local, mixed=None):
     node = f"""  - name: Tsubasa
@@ -792,6 +805,7 @@ def install():
     info(f'  管理菜单  {entry()}    重新导出  {entry()} export')
     show(endpoint, hint=False)
     if sys.stdout.isatty():
+        show_link(share_link(password(), endpoint))
         style = choose('Mihomo  1 独立 YAML  /  2 节点片段  /  0 跳过 [1]：', ('1','2','0'), '1')
         if style != '0':
             show_yaml(endpoint[2], snippet=style == '2')
@@ -946,10 +960,10 @@ def menu():
     first = '刷新管理脚本' if STATE.is_file() else '安装 Tsubasa'
     for key, label in [('1',first), ('2','导出客户端配置'),
                        ('3','更新核心'), ('4','查看状态'), ('5','全量卸载'),
-                       ('6','Mihomo 配置 / 节点'), ('0','退出')]:
+                       ('6','Mihomo 配置 / 节点'), ('7','导出 Desk 链接'), ('0','退出')]:
         info(f'  {accent(key, "31" if key == "5" else "36")}   {label}')
     actions = {'1':'install','2':'client','3':'update','4':'status','5':'uninstall',
-               '6':'yaml','0':'quit'}
+               '6':'yaml','7':'link','0':'quit'}
     return actions[choose('选择操作：', actions)]
 
 def lock_task(readonly):
@@ -977,7 +991,7 @@ def main(argv):
         snippet = choose('1 独立配置  /  2 已有配置加节点 [1]：', ('1','2'), '1') == '2'
         show_yaml(port('Yamabiko 本地 SOCKS5 端口',10880), snippet)
         return
-    require(action in ('install','setup','export','client','update','status','uninstall','rotate-key','harden'),
+    require(action in ('install','setup','export','client','link','update','status','uninstall','rotate-key','harden'),
             '无效操作，请用 --help 查看。')
     fd = lock_task(action == 'status')
     try:
@@ -1021,7 +1035,7 @@ def manage(action):
         uninstall(state)
     elif action=='update':
         update(state)
-    elif action in ('export','client'):
+    elif action in ('export','client','link'):
         check_files(state)
         if not active():
             info('服务未运行，可导出配置，启动服务后才能连接。')
@@ -1034,12 +1048,18 @@ def manage(action):
             if ask('此编号已登记。确认给原设备重新导出？[y/N]：').lower() != 'y':
                 info('已取消。')
                 return
+        if action == 'link':
+            name = ask('节点名称 [Tsubasa]：') or 'Tsubasa'
+            link = share_link(password(), endpoint, name)
         if not saved or endpoint[3] not in used:
             updated = dict(state, devices=sorted(used | {endpoint[3]}))
             if not saved:
                 updated['endpoint'] = endpoint
             save(STATE,json.dumps(updated))
-        show(endpoint, paired)
+        if action == 'link':
+            show_link(link)
+        else:
+            show(endpoint, paired)
     else:
         raise RuntimeError('不支持该操作。')
 
