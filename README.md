@@ -1,331 +1,192 @@
 # Tsubasa Manager
 
-轻量化 Tsubasa 一键安装与管理脚本，适用于 Debian 12 / 13。
+适用于 **Debian 12 / 13** 的 Tsubasa 一键安装与管理脚本。安装后输入 `ts` 打开菜单，管理服务端、更新核心或导出客户端配置。
 
-基于官方 Tsubasa 核心，支持 IPv4 / IPv6 双栈入口、自动获取最新正式版、Yamabiko 客户端配置导出、核心更新及卸载检查。
+- **安装**　自动识别 AMD64 / ARM64，补齐依赖，验证上游正式版清单签名与核心包 SHA256，生成 256 位随机密码，配置 systemd 自启。
+- **连接**　支持 IPv4 / IPv6 入口、NAT 端口映射和多设备，按需生成 Yamabiko TOML、Mihomo YAML 或节点片段。
+- **维护**　更新核心时保留密码和配置，启动失败尝试回滚。卸载后检查端口、隧道路由及防火墙状态。
 
-## 功能特点
-
-- 自动识别 AMD64 / ARM64 架构
-- 自动安装所需依赖
-- 自动获取官方 Latest Release
-- SHA256 完整性校验
-- 自动生成 256 bit 随机密码
-- 支持 IPv4 / IPv6 入口交互选择
-- 自动处理 IPv6 地址方括号
-- 支持手动指定公网 IP
-- 支持 NAT 内外端口不同
-- 自定义服务端 UDP 端口
-- 自定义客户端 SOCKS5 端口
-- 自动配置 systemd 开机自启
-- 一键导出 Yamabiko TOML 配置
-- 更新核心时保留原有配置及密码
-- 更新失败尝试自动回滚
-- 卸载后检查网络状态
-- 无需 Docker，无需域名，无需证书
-
-## 系统要求
-
-| 项目 | 要求 |
-|---|---|
-| 系统 | Debian 12 / 13 |
-| 架构 | AMD64 / ARM64 |
-| 权限 | root |
-| 服务管理 | systemd |
-| 网络 | 支持 UDP |
-| 虚拟网卡 | TUN/TAP |
-| Python | 3.11+ |
-
-推荐使用 KVM 虚拟机。
-
-LXC、OpenVZ 等环境需确认已开放 TUN/TAP 及相应网络管理权限。
+无需 Docker、域名或证书。
 
 ## 一键安装
 
-```bash
-curl -fsSL -o tsubasa-manager.sh https://raw.githubusercontent.com/WhiteMitty/tsubasa-manager/main/tsubasa-manager.sh && bash tsubasa-manager.sh
-```
+在 VPS 上以 **root** 登录，在自己的工作目录中任选一条执行。两条命令都会将脚本保存为 `tsubasa-manager.sh`，覆盖当前目录的同名文件，下载成功后开始安装。
 
-如果系统尚未安装 curl，请先执行：
+**curl**
 
 ```bash
-apt update && apt install -y curl ca-certificates
+curl -fsSL -o tsubasa-manager.sh https://raw.githubusercontent.com/WhiteMitty/tsubasa-manager/main/tsubasa-manager.sh && bash tsubasa-manager.sh install
 ```
 
-## 管理菜单
+**wget**
+
+```bash
+wget -O tsubasa-manager.sh https://raw.githubusercontent.com/WhiteMitty/tsubasa-manager/main/tsubasa-manager.sh && bash tsubasa-manager.sh install
+```
+
+如果两个工具都没有，先安装一个即可。
+
+```bash
+apt-get update && apt-get install -y curl ca-certificates
+```
+
+已下载脚本可直接运行 `bash tsubasa-manager.sh install`。已有本工具管理的实例时，重复执行安装命令只刷新管理脚本和快捷命令。更新服务端核心请用 `ts update`。新装默认限制 systemd 服务权限，旧版刷新后可运行 `ts harden`，确认后重启生效。
+
+### 系统要求
+
+| 项目 | 要求 |
+| --- | --- |
+| 系统 | Debian 12 / 13，AMD64 或 ARM64，使用 systemd |
+| 权限 | root，可创建 TUN 设备，具备网络管理权限 |
+| 网络 | 允许 UDP 入站，`10.9.0.0/24` 与现有路由不冲突 |
+| 依赖 | Bash、Python 3.11+。安装时自动补齐缺失的 Python、curl、OpenSSL、CA 证书、iproute2 和 nftables |
+
+**LXC / OpenVZ**　需开放 `/dev/net/tun` 并支持 systemd 的命名空间与控制组限制。若启动报 `226/NAMESPACE` 或 `219/CGROUP`，请联系宿主机管理员核对容器权限。脚本不会自动关闭加固。
+
+## 安装时怎么填
+
+普通 VPS 可沿用默认端口。请在主机防火墙和云安全组放行对应的 **UDP** 流量。
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| 服务端监听端口 | `15300/UDP` | VPS 实际监听的端口 |
+| 公网入口 | 优先 IPv4 | `4` 选 IPv4，`6` 选 IPv6，`m` 手填 IP |
+| 公网 UDP 端口 | 与监听端口相同 | NAT 主机填服务商映射的外部端口 |
+| Yamabiko SOCKS5 | `127.0.0.1:10880` | 仅在客户端使用 |
+| 设备编号 | `2` | 对应 `10.9.0.2/24`，同时在线的设备使用不同编号 |
+| Mihomo 混合端口 | `127.0.0.1:7890` | 生成独立 YAML 时设置，不能与 SOCKS5 端口相同 |
+
+**双栈入口**　脚本通过 ipify 探测出口 IP，请与 VPS 面板核对。手填时只输入 IP，脚本会处理 IPv6 方括号。入口地址族不决定访问网站时的出口地址族。
+
+**NAT 示例**　若服务商将公网 `35000/UDP` 映射到 VPS 的 `15300/UDP`，监听端口填 `15300`，公网端口填 `35000`。映射需事先在服务商面板配置。
+
+| 场景 | 生成的 Yamabiko 配置 |
+| --- | --- |
+| IPv4 | `exits = ["VPS=203.0.113.10:15300"]` |
+| IPv6 | `exits = ["VPS=[2001:db8::10]:15300"]` |
+| NAT | `exits = ["VPS=203.0.113.10:35000"]` |
+
+## 客户端使用
 
 ```text
-Tsubasa Manager   ·   Debian 12 / 13
-
-  1  安装官方最新正式版
-  2  导出 Yamabiko TOML
-  3  更新到官方 latest
-  4  查看状态
-  5  卸载
-  0  退出
+应用 → Mihomo 或 v2rayN（可选）→ Yamabiko → Tsubasa 服务端
+                                本机 SOCKS5     公网 UDP
 ```
 
-后续重新进入管理菜单：
+### 1. 保存客户端配置
 
-```bash
-bash tsubasa-manager.sh
-```
+安装完成后先输出 TOML，再选择 **1** 生成独立 YAML、**2** 生成节点片段或 **0** 跳过。每段只复制两条边界线之间的正文，保留缩进。
 
-## 快捷命令
+| 输出 | 从哪里开始 | 复制到哪里 | 保存方式 |
+| --- | --- | --- | --- |
+| Yamabiko | `password =` | `[obfs]` 下的 `enabled = true` | 保存为 `yamabiko.toml` |
+| Mihomo 独立配置 | `mixed-port:` | `- MATCH,Tsubasa` | 另存为 `mihomo.yaml` |
+| Mihomo 节点 | `- name: Tsubasa` | `udp: false` | 追加到已有 YAML 的 `proxies:` 列表 |
 
-### 安装
+> **请妥善保管 TOML。** 其中含服务端密码，请勿上传至公开仓库。Windows 记事本另存时选择「所有文件」和 UTF-8，避免文件名末尾多出 `.txt`。
 
-```bash
-bash tsubasa-manager.sh install
-```
+### 2. 启动 Yamabiko（Windows）
 
-### 导出客户端配置
-
-```bash
-bash tsubasa-manager.sh export
-```
-
-支持重新选择 IPv4 / IPv6 入口及本地 SOCKS5 端口。
-
-不会重置密码，不会重启服务。
-
-### 更新核心
-
-```bash
-bash tsubasa-manager.sh update
-```
-
-每次更新均重新查询官方最新正式版。
-
-下载和校验完成后再停止原服务，更新失败时尝试恢复旧版本。
-
-### 查看状态
-
-```bash
-bash tsubasa-manager.sh status
-```
-
-### 卸载
-
-```bash
-bash tsubasa-manager.sh uninstall
-```
-
-根据提示输入大写 `DELETE` 确认卸载。
-
-## 默认配置
-
-| 参数 | 默认值 |
-|---|---|
-| 服务端监听端口 | 15300/UDP |
-| 客户端 SOCKS5 | 127.0.0.1:10880 |
-| 服务端隧道地址 | 10.9.0.1/24 |
-| 客户端隧道地址 | 10.9.0.2/24 |
-| Gateway | 开启 |
-| Streams | 开启 |
-| FEC | 开启 |
-| Multi | 开启 |
-| Obfs | 开启 |
-| Firewall 自动管理 | 关闭 |
-
-请自行确认 VPS 防火墙及云平台安全组已放行对应 UDP 端口。
-
-脚本不清空现有 nftables 规则，不额外写入持久化 sysctl 调优配置。
-
-## 双栈入口
-
-安装时自动探测 VPS 的公网 IPv4 / IPv6 地址。
-
-```text
-4) IPv4   203.0.113.10
-6) IPv6   [2001:db8::10]
-
-选择入口 4 / 6 / m 手动填写：
-```
-
-- 输入 `4` 使用 IPv4
-- 输入 `6` 使用 IPv6
-- 输入 `m` 手动指定 IP 地址
-
-公网地址通过 ipify 探测，请与 VPS 管理面板核对。
-
-支持自动处理 IPv6 地址格式。
-
-IPv4 示例：
-
-```toml
-exits = ["VPS=203.0.113.10:15300"]
-```
-
-IPv6 示例：
-
-```toml
-exits = ["VPS=[2001:db8::10]:15300"]
-```
-
-入口地址的选择仅决定客户端如何连接 VPS，不强制目标网站的出口地址族。
-
-## NAT VPS
-
-支持服务端监听端口与公网映射端口不同。
-
-例如：
-
-| 项目 | 端口 |
-|---|---|
-| VPS 内部监听 | 15300 |
-| 公网映射端口 | 35000 |
-| 客户端连接端口 | 35000 |
-
-需提前在服务商控制面板配置 UDP 端口映射。
-
-## Windows 客户端
-
-下载官方 Yamabiko：
-
-https://github.com/AFK-in-RL/yamabiko/releases/latest
-
-选择对应 Windows 架构的压缩包并解压。
-
-将脚本输出的客户端配置复制到任意 `.toml` 文件中。
-
-例如：
-
-```text
-JP-01.toml
-US-01.toml
-HK-01.toml
-```
-
-配置示例：
-
-```toml
-password = "YOUR_PASSWORD"
-exits = ["VPS=203.0.113.10:15300"]
-mode = "proxy"
-socks-listen = "127.0.0.1:10880"
-tun-addr = "10.9.0.2/24"
-
-[route]
-domestic = "none"
-
-[fec]
-enabled = true
-
-[obfs]
-enabled = true
-```
-
-在客户端目录打开 PowerShell：
+下载并解压 [Yamabiko Windows 版](https://github.com/AFK-in-RL/yamabiko/releases/latest)，将 `yamabiko.toml` 放到 `yamabiko.exe` 旁。在该目录打开 PowerShell。
 
 ```powershell
-.\yamabiko.exe -config .\JP-01.toml
+.\yamabiko.exe -config .\yamabiko.toml
 ```
 
-保持窗口运行。
-
-另开一个 PowerShell 测试出口：
+保持窗口运行，另开一个 PowerShell 测试出口。应返回 VPS 出口 IP。
 
 ```powershell
 curl.exe --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
 ```
 
-## 接入 v2rayN
+### 3. 接入 Mihomo 或 v2rayN
 
-添加一个 SOCKS 节点。
+> **请关闭 Mihomo TUN。** 独立 YAML 用于系统代理或应用代理，不配置 DNS 劫持，也不转发 UDP。需要 QUIC、语音或全局 TUN 时，请另行配置并验证。
 
-| 参数 | 值 |
-|---|---|
-| 类型 | SOCKS5 |
-| 地址 | 127.0.0.1 |
-| 端口 | 10880 |
-| 用户名 | 留空 |
-| 密码 | 留空 |
+**Mihomo** 通过本机 SOCKS5 连接 Yamabiko。两者需在同一台设备上运行，单独导入 YAML 无法连接 Tsubasa。
 
-如果安装时修改了本地端口，请同步修改。
+- **新配置**　导入并启用 `mihomo.yaml`，开启系统代理，或将应用的 HTTP 代理设为 `127.0.0.1:7890`。独立配置将进入 Mihomo 的 TCP 流量交给 Yamabiko。
+- **已有分流**　运行 `ts node 10880`，将输出追加到原有 `proxies:` 列表下，再将 `Tsubasa` 加入所用策略组并选中。不要重复添加顶层 `proxies:`。
 
-建议先独立测试 Yamabiko，再接入其他代理客户端。
+```yaml
+  - name: Tsubasa
+    type: socks5
+    server: 127.0.0.1
+    port: 10880
+    udp: false
+```
 
-## 多设备使用
+**v2rayN** 添加 SOCKS5 节点，地址填 `127.0.0.1`，端口填 `10880`，用户名和密码留空。无需运行 Mihomo。
 
-多个客户端同时连接同一服务端时，请分别使用不同的隧道地址。
+修改过本机端口时，请同步替换上面的端口。节点的 `udp: false` 不影响 Yamabiko 与 VPS 之间的 UDP 隧道。
 
-| 设备 | tun-addr |
-|---|---|
-| Server | 10.9.0.1/24 |
-| Client 1 | 10.9.0.2/24 |
-| Client 2 | 10.9.0.3/24 |
-| Client 3 | 10.9.0.4/24 |
+## 管理菜单与快捷命令
 
-脚本默认导出 `10.9.0.2/24`，其他设备请自行修改。
+安装后以 root 执行 `ts`。普通用户可运行 `ts --help`、`ts mihomo` 和 `ts node`。若已有同名命令，脚本会保留它，请改用 `/opt/tsubasa-manager/tsubasa-manager.sh`。
 
-## 服务管理
+| 菜单 | 命令 | 用途 |
+| --- | --- | --- |
+| 1 | `bash tsubasa-manager.sh install` | 首次安装，或从新下载的脚本刷新管理工具 |
+| 2 | `ts export` | 导出 TOML，菜单还可配套生成 YAML |
+| 3 | `ts update` | 下载并校验正式版后再切换核心 |
+| 4 | `ts status` | 查看版本、端口、服务状态并检查监听 |
+| 5 | `ts uninstall` | 卸载并检查残留 |
+| 6 → 1 | `ts mihomo 10880` | 生成独立 YAML |
+| 6 → 2 | `ts node 10880` | 只生成 SOCKS5 节点片段 |
+| — | `ts harden` | 将原版托管服务迁移到加固模板，确认后重启 |
+| — | `ts rotate-key` | 轮换共享密码，确认后重启，所有旧 TOML 失效 |
 
-| 功能 | 命令 |
-|---|---|
-| 启动 | `systemctl start tsubasa` |
-| 停止 | `systemctl stop tsubasa` |
+**重新导出**　`ts export` 可沿用首次安装时的参数，也可选择重新填写。停服时也能导出。后续导出保留初始参数，并登记用过的设备编号。
+
+**添加设备**　运行 `ts export`，选择 **2 添加设备**，沿用安装时的公网入口，输入未占用的编号（2–254）。例如第一台用 `2`，第二台用 `3`。旧版没有入口记录时按提示重新填写。旧版未记录的其他设备需自行核对。导出不会修改密码或重启服务。
+
+**共享密码**　设备编号仅用于区分隧道地址。所有设备共用一个密码，无法按编号撤销权限。若 TOML 泄露，运行 `ts rotate-key` 并输入 `ROTATE`，然后为所有可信设备重新导出。
+
+<details>
+<summary>服务管理、默认设置和安装路径</summary>
+
+| 操作 | 命令 |
+| --- | --- |
+| 启动 / 停止 | `systemctl start tsubasa` / `systemctl stop tsubasa` |
 | 重启 | `systemctl restart tsubasa` |
-| 状态 | `systemctl status tsubasa` |
-| 开机自启 | `systemctl enable tsubasa` |
-| 取消自启 | `systemctl disable tsubasa` |
+| 开机自启 / 取消 | `systemctl enable tsubasa` / `systemctl disable tsubasa` |
 | 实时日志 | `journalctl -u tsubasa -f` |
-| 最近日志 | `journalctl -u tsubasa -n 100 --no-pager` |
+| 最近日志 | `journalctl -u tsubasa -n 50 --no-pager` |
 
-## 安装路径
+服务端隧道地址为 `10.9.0.1/24`，启用 Gateway、Streams、FEC 和 Multi，客户端配置启用 FEC 和 Obfs。
 
-| 文件 | 用途 |
-|---|---|
-| `/opt/tsubasa-manager/tsubasa-tun` | 核心程序 |
+| 路径 | 用途 |
+| --- | --- |
+| `/usr/local/bin/ts` | 快捷命令 |
+| `/opt/tsubasa-manager/tsubasa-manager.sh` | 管理脚本 |
+| `/opt/tsubasa-manager/tsubasa-tun` | 服务端核心 |
 | `/opt/tsubasa-manager/exit.toml` | 服务端配置 |
 | `/opt/tsubasa-manager/password.env` | 密码文件 |
-| `/opt/tsubasa-manager/manager.json` | 安装记录 |
+| `/opt/tsubasa-manager/manager.json` | 安装记录与初始入口 |
 | `/etc/systemd/system/tsubasa.service` | systemd 服务 |
 
-## 卸载说明
+</details>
 
-卸载时执行以下操作：
+## 网络与更新
 
-- 停止服务并确认进程退出
-- 取消开机自启
-- 删除 systemd 服务文件
-- 删除核心程序
-- 删除服务端配置
-- 删除密码及安装记录
-- 清理空安装目录
-- 检查 UDP 端口占用
-- 检查隧道地址及路由
-- 对比安装前后的 IPv4 Forwarding 状态
-- 对比安装前后的 nftables 规则摘要
-- 可选择删除下载的管理脚本
+- `firewall = false` 关闭上游主机防火墙管理及相关限速功能。启用 `gateway` 后，核心仍可能开启 IPv4 转发并添加 NAT、转发规则。异常退出后请核对残留。
+- `ts update` 验证签名和哈希，再用新核心执行 `-check`。拒绝降级与跨协议代际自动更新。预检失败时原服务保持运行，终端会显示精简的错误原因。
+- 自行修改服务文件后仍可查看状态、导出配置。更新、迁移和卸载前需先核对并恢复托管的服务定义。
 
-出于对现有系统及其他服务的保护，脚本不会强制清空防火墙、重置系统转发参数或删除系统共享依赖。
+## 卸载
 
-发现网络状态差异时会给出警告，请根据实际情况检查。
+```bash
+ts uninstall
+```
 
-本脚本仅负责管理自身安装的实例，不接管其他脚本或手动安装的服务。
+输入大写 `DELETE` 确认。先核对记录中的下载副本，若已失效，再检查当前运行的同名脚本。仅在哈希匹配且你确认后删除该副本。
 
-## 注意事项
+脚本停止服务、删除托管的自启链接和服务文件、核心、配置、密码、安装记录、管理脚本及快捷命令，然后检查 UDP 端口、隧道地址、路由、IPv4 转发和 nftables 规则摘要。
 
-- 请妥善保管客户端 TOML，其中包含连接密码。
-- 请勿将实际使用的配置文件上传至公开仓库。
-- 本地 SOCKS5 模式仅处理交给代理的应用流量。
-- 请确保 10.9.0.0/24 未与现有网络发生冲突。
-- 下载采用官方 SHA256 清单进行完整性校验，未额外验证作者签名。
-- 上游版本及配置格式可能发生变化，更新前建议阅读官方发布说明。
-- 建议首次部署使用独立测试环境。
+若可读取 iptables，还会对比本隧道带 `tsubasa-gw` 标记的 NAT 规则数量。仅全局规则摘要或转发参数变化时会提醒复核，不判定为卸载失败。保留共享依赖、历史日志和额外文件，不强制清空防火墙或重置系统转发参数。自行添加的云安全组规则和端口映射请另行撤销。
 
 ## 上游项目
 
-- [Tsubasa](https://github.com/AFK-in-RL/tsubasa)
-- [Tsubasa Releases](https://github.com/AFK-in-RL/tsubasa/releases/latest)
-- [Yamabiko](https://github.com/AFK-in-RL/yamabiko)
-- [Yamabiko Releases](https://github.com/AFK-in-RL/yamabiko/releases/latest)
+[Tsubasa](https://github.com/AFK-in-RL/tsubasa) · [Tsubasa Releases](https://github.com/AFK-in-RL/tsubasa/releases/latest) · [Yamabiko](https://github.com/AFK-in-RL/yamabiko) · [Mihomo SOCKS 配置](https://wiki.metacubex.one/config/proxies/socks/)
 
-## 声明
-
-本项目为独立的第三方安装管理工具，与上游项目无隶属关系。
-
-不内置、不修改、不重新分发上游核心程序，安装时直接从上游官方 GitHub Releases 获取。
-
-请遵守上游项目的许可证及非商业使用条款。
+本项目为独立的第三方管理工具，不内置或重新分发上游核心。通过 OpenSSL 和[上游固定公钥](https://github.com/AFK-in-RL/tsubasa/blob/main/internal/update/update.go)验证官方 SHA256 清单的 Ed25519 签名，缺失或验证失败会停止安装或更新。校验范围不含管理脚本本身。请遵守上游许可及非商业使用条款。
