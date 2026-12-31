@@ -7,8 +7,9 @@ run_manager() {
     local source_file="${BASH_SOURCE[0]:-}"
     case "${1:-menu}" in
         help|-h|--help)
-            echo '用法  ts [install|setup|export|link|mihomo [端口]|node [端口]|update|status|harden|rotate-key|uninstall]'
+            echo '用法  ts [install|setup|export|link|mihomo [端口]|node [端口]|update|status|force-stop|harden|rotate-key|uninstall]'
             echo '先下载为文件，再运行 bash tsubasa-manager.sh install。已有安装用 setup 刷新脚本。'
+            echo 'force-stop 停止已识别的 Tsubasa 服务，超时后强制终止，保留文件。'
             echo 'link 生成 Tsubasa Desk 导入链接（含密码）'
             echo 'export 导出 TOML · mihomo 生成独立 YAML · node 生成节点片段（默认 SOCKS5 端口 10880）'
             return ;;
@@ -29,7 +30,7 @@ run_manager() {
     esac
     if ! command -v python3 >/dev/null; then
         case "${1:-menu}" in
-            menu|install|'')
+            menu|install|force-stop|'')
                 apt-get update >&2
                 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 >&2 ;;
             *) echo '请先安装 python3。' >&2; return 1 ;;
@@ -42,6 +43,7 @@ run_manager() {
     umask 077
     exec python3 -I - "$source_file" "$@" <<'PYTHON'
 import base64
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import ipaddress
@@ -632,13 +634,153 @@ def health(listen, wait=True):
                     return
     raise RuntimeError('未确认核心稳定监听，请查 journalctl -u tsubasa -n 50。')
 
-def guard_new():
-    for p in [ROOT,UNIT,*OLD,ENABLED]:
+def guard_new(legacy=False):
+    for p in [ROOT,UNIT,ENABLED] + ([] if legacy else OLD):
         require(not os.path.lexists(p), f'发现已有路径 {p}，不覆盖、不接管。')
     require(ctl('show','-p','LoadState','--value',SERVICE,check=False).stdout.strip()=='not-found',
             '已有同名服务，请先核实。')
     for d in ['/etc/systemd/system','/run/systemd/system','/usr/lib/systemd/system']:
         require(not (Path(d)/(SERVICE+'.d')).exists(),'发现同名服务的额外配置。')
+
+def service_details():
+    # Do not display ExecStart arguments: older deployments may pass a password.
+    fields = 'Id,LoadState,ActiveState,FragmentPath,DropInPaths,NeedDaemonReload,MainPID,ControlPID,ExecStart'
+    result = ctl('show','--no-pager','--all','--property='+fields,SERVICE,check=False,quiet=True)
+    data = dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+    require(data.get('LoadState') in ('loaded','not-found') and data.get('ActiveState'),
+            '无法确认服务状态，请检查 systemctl status tsubasa。')
+    return data
+
+def is_stopped(data):
+    return (data.get('ActiveState') in ('inactive','failed')
+            and data.get('MainPID','0') == '0' and data.get('ControlPID','0') == '0')
+
+def inspect_unit():
+    data = service_details()
+    if data['LoadState'] == 'not-found' and not os.path.lexists(UNIT):
+        require(is_stopped(data),'服务文件缺失但进程仍在，拒绝操作。')
+        return None, data
+    require(data.get('Id') == SERVICE and data.get('FragmentPath') == str(UNIT)
+            and UNIT.is_file() and not UNIT.is_symlink(),
+            f'服务来源不明或不是常规文件，请先查看 systemctl cat {SERVICE}。')
+    meta = UNIT.stat()
+    require(meta.st_uid == 0 and not meta.st_mode & 0o022, '服务文件属主或写入权限不安全。')
+    require(not data.get('DropInPaths') and data.get('NeedDaemonReload') == 'no',
+            '存在额外配置或服务定义尚未重载，请先核对 systemctl cat tsubasa。')
+    starts = re.findall(r'\{\s*path=([^;\s]+)\s*;',data.get('ExecStart',''))
+    require(len(starts)==1 and re.fullmatch(r'/(?:[\w.+-]+/)*tsubasa(?:-tun|-server)?', starts[0]),
+            '未识别到直接启动的 Tsubasa 核心，不处理同名服务。请核对 systemctl cat tsubasa。')
+    return (meta.st_dev, meta.st_ino, digest(UNIT), starts[0]), data
+
+def show_conflict(identity, data):
+    heading('检测到已有 Tsubasa 服务')
+    info(f'  服务文件  {UNIT}')
+    if identity:
+        info(f"  核心路径  {identity[-1]}")
+        info(f"  当前状态  {data['ActiveState']}  ·  PID {data.get('MainPID','0')}")
+    else:
+        info(f'  仅发现失效的自启链接  {ENABLED}')
+
+def wait_stopped(seconds):
+    deadline = time.monotonic()+seconds
+    while True:
+        if is_stopped(service_details()):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+def force_stop(identity):
+    current, data = inspect_unit()
+    require(current == identity and identity, '服务已变化，取消停止。')
+    if is_stopped(data):
+        return
+    info('正在停止服务，最多等待 30 秒…')
+    ctl('stop','--no-block',SERVICE)
+    if not wait_stopped(30):
+        current, data = inspect_unit()
+        require(current == identity, '服务定义已变化，拒绝强制结束。')
+        if not is_stopped(data):
+            info('正常停止超时，仅对 tsubasa.service 发送 SIGKILL。请复核网关和转发规则。')
+            ctl('kill','--signal=SIGKILL',SERVICE,check=False)
+            require(wait_stopped(10), '服务仍未停止，保留原有文件。请检查 journalctl -u tsubasa -n 50。')
+
+def stop_command():
+    identity, data = inspect_unit()
+    if identity and os.path.lexists(ROOT):
+        require(known_unit(load_state()), '服务文件与托管记录不符，拒绝停止。')
+    if not identity or is_stopped(data):
+        info('服务已停止或未安装，无需操作。')
+        return
+    show_conflict(identity,data)
+    if ask('停止此服务？超时将强制终止，保留配置和自启设置 [y/N]：').lower() != 'y':
+        info('已取消。')
+        return
+    force_stop(identity)
+    info('服务已停止。要处理旧服务文件冲突，请重新运行新版脚本的 install 命令。')
+
+def legacy_check():
+    require(not os.path.lexists(ROOT), '管理目录已出现，取消迁移。')
+    if os.path.lexists(ENABLED):
+        require(points_to(ENABLED, UNIT),'自启链接指向其他服务，拒绝操作。')
+    for folder in [UNIT.parent,Path('/run/systemd/system'),Path('/usr/lib/systemd/system')]:
+        require(not os.path.lexists(folder/(SERVICE+'.d')), '检测到额外服务配置，拒绝自动迁移。')
+    identity, data = inspect_unit()
+    enabled = str(ENABLED.readlink()) if os.path.lexists(ENABLED) else None
+    require(identity or enabled is not None, '冲突文件已消失，请重新执行安装。')
+    return (identity,enabled), data
+
+@contextmanager
+def retire_legacy(plan):
+    if plan is None:
+        yield
+        return
+    current, data = legacy_check()
+    require(current == plan, '旧服务在确认后已变化，取消迁移。')
+    identity, enabled = plan
+    was_running = not is_stopped(data)
+    backup = Path(tempfile.mkdtemp(prefix='.tsubasa-backup-',dir=UNIT.parent))
+    moved = []
+    stopped = False
+    try:
+        if identity:
+            force_stop(identity)
+            stopped = True
+        current, data = legacy_check()
+        require(current == plan and is_stopped(data),'旧服务发生变化或已重新启动，取消迁移。')
+        if data['ActiveState'] == 'failed':
+            ctl('reset-failed',SERVICE)
+        for path, name in [(ENABLED,'autostart.bak'),(UNIT,'tsubasa.service.bak')]:
+            if os.path.lexists(path):
+                destination = backup/name
+                path.rename(destination)
+                moved.append((path,destination))
+        info(f'旧服务备份  {backup}')
+        ctl('daemon-reload')
+        guard_new(legacy=True)
+        yield
+    except BaseException as exc:
+        try:
+            require(not os.path.lexists(ROOT),'新安装目录仍存在，拒绝覆盖。')
+            for path, saved in reversed(moved):
+                require(not os.path.lexists(path),f'{path} 已被占用。')
+                saved.rename(path)
+            if moved:
+                ctl('daemon-reload')
+            if stopped and was_running:
+                require(inspect_unit()[0] == identity,'原服务身份发生变化。')
+                ctl('start',SERVICE)
+                require(active(),'原服务未恢复运行。')
+            if moved or stopped:
+                info('已恢复原有服务文件和自启设置。')
+        except Exception as recovery:
+            raise RuntimeError(f'安装中止（{exc}），恢复未完成：{recovery} 请核对 {backup}') from exc
+        finally:
+            try:
+                backup.rmdir()
+            except OSError:
+                pass
+        raise
 
 def known_unit(state):
     if UNIT.is_symlink() or not UNIT.is_file():
@@ -758,12 +900,22 @@ multi = true
 
 def install():
     source = read_source()
-    guard_new()
+    plan = None
+    if os.path.lexists(UNIT) or os.path.lexists(ENABLED):
+        plan, data = legacy_check()
+        show_conflict(plan[0],data)
+        info('将备份旧服务和自启链接，保留旧程序及配置。新安装会生成新密码，旧客户端需重新导入。')
+        if ask('停止旧服务（超时强制终止）并继续安装？[y/N]：').lower() != 'y':
+            info('已取消，原服务未修改。')
+            return
+    else:
+        guard_new()
     dependencies()
-    check_network()
+    if plan is None:
+        check_network()
     while True:
         listen = port('服务端 UDP 监听端口',15300)
-        if not out('ss','-Huan','sport = :'+str(listen)):
+        if plan or not out('ss','-Huan','sport = :'+str(listen)):
             break
         info(f'UDP {listen} 已占用，请换一个端口。')
     endpoint = select_endpoint(listen)
@@ -775,31 +927,38 @@ def install():
     with tempfile.TemporaryDirectory(prefix='.tsubasa-',dir=ROOT.parent) as tmp:
         stage = Path(tmp)
         new = download(stage,tag)
-        state = dict(owner=MARK,version=tag,port=listen,endpoint=endpoint,devices=[endpoint[3]],
-                     sha256=digest(new),
-                     unit_sha256=hashlib.sha256(UNIT_TEXT.encode()).hexdigest(),**snapshot())
-        guard_new()
-        ROOT.mkdir(mode=0o700)
-        try:
-            save(STATE,json.dumps(state))
-            shutil.copyfile(new, CORE)
-            CORE.chmod(0o755)
-            require(digest(CORE)==state['sha256'],'核心写入后校验失败。')
-            save(ENV,'TSUBASA_PASSWORD='+secrets.token_hex(32)+'\n')
-            save(CONF,server_text(listen))
-            preflight(CORE, password())
-            save(UNIT,UNIT_TEXT,0o644,exclusive=True)
-            cmd('systemd-analyze','verify',UNIT)
-            ctl('daemon-reload')
-            ctl('enable','--now',SERVICE)
-            health(listen)
-            setup(state, source)
-        except BaseException:
-            if UNIT.is_file():
-                startup_hint()
-            info('首次安装失败，尝试移除本次安装内容。')
-            remove(state)
-            raise
+        with retire_legacy(plan):
+            if plan:
+                check_network()
+                require(not out('ss','-Huan','sport = :'+str(listen)),f'UDP {listen} 仍被占用，请换端口。')
+            state = dict(owner=MARK,version=tag,port=listen,endpoint=endpoint,devices=[endpoint[3]],
+                         sha256=digest(new),
+                         unit_sha256=hashlib.sha256(UNIT_TEXT.encode()).hexdigest(),**snapshot())
+            if plan is None:
+                guard_new()
+            else:
+                guard_new(legacy=True)
+            ROOT.mkdir(mode=0o700)
+            try:
+                save(STATE,json.dumps(state))
+                shutil.copyfile(new, CORE)
+                CORE.chmod(0o755)
+                require(digest(CORE)==state['sha256'],'核心写入后校验失败。')
+                save(ENV,'TSUBASA_PASSWORD='+secrets.token_hex(32)+'\n')
+                save(CONF,server_text(listen))
+                preflight(CORE, password())
+                save(UNIT,UNIT_TEXT,0o644,exclusive=True)
+                cmd('systemd-analyze','verify',UNIT)
+                ctl('daemon-reload')
+                ctl('enable','--now',SERVICE)
+                health(listen)
+                setup(state, source)
+            except BaseException:
+                if UNIT.is_file():
+                    startup_hint()
+                info('首次安装失败，尝试移除本次安装内容。')
+                remove(state)
+                raise
     info(f'本机监听已确认。请检查防火墙和云安全组允许 UDP {endpoint[1]} 到 UDP {listen}。')
     heading(f'安装完成  ·  {tag}')
     info(f'  管理菜单  {entry()}    重新导出  {entry()} export')
@@ -955,15 +1114,16 @@ def menu():
         if SCRIPT in (MANAGER,SHORT):
             info(f'  {entry()} status  ·  {entry()} export  ·  {entry()} update')
     else:
-        info('  未找到托管记录')
+        info('  已有同名服务，选 1 检查并备份迁移' if os.path.lexists(UNIT) else '  未找到托管记录')
     info('  ──────────────────────────────')
     first = '刷新管理脚本' if STATE.is_file() else '安装 Tsubasa'
     for key, label in [('1',first), ('2','导出客户端配置'),
                        ('3','更新核心'), ('4','查看状态'), ('5','全量卸载'),
-                       ('6','Mihomo 配置 / 节点'), ('7','导出 Desk 链接'), ('0','退出')]:
+                       ('6','Mihomo 配置 / 节点'), ('7','导出 Desk 链接'),
+                       ('8','强制停止服务'), ('0','退出')]:
         info(f'  {accent(key, "31" if key == "5" else "36")}   {label}')
     actions = {'1':'install','2':'client','3':'update','4':'status','5':'uninstall',
-               '6':'yaml','7':'link','0':'quit'}
+               '6':'yaml','7':'link','8':'force-stop','0':'quit'}
     return actions[choose('选择操作：', actions)]
 
 def lock_task(readonly):
@@ -991,7 +1151,7 @@ def main(argv):
         snippet = choose('1 独立配置  /  2 已有配置加节点 [1]：', ('1','2'), '1') == '2'
         show_yaml(port('Yamabiko 本地 SOCKS5 端口',10880), snippet)
         return
-    require(action in ('install','setup','export','client','link','update','status','uninstall','rotate-key','harden'),
+    require(action in ('install','setup','export','client','link','update','status','uninstall','rotate-key','harden','force-stop'),
             '无效操作，请用 --help 查看。')
     fd = lock_task(action == 'status')
     try:
@@ -1000,6 +1160,9 @@ def main(argv):
         os.close(fd)
 
 def manage(action):
+    if action == 'force-stop':
+        stop_command()
+        return
     if not os.path.lexists(ROOT):
         if action=='install':
             install()

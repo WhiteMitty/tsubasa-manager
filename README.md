@@ -3,7 +3,7 @@
 适用于 **Debian 12 / 13** 的 Tsubasa 一键安装与管理脚本。安装后输入 `ts` 打开菜单，管理服务端、更新核心或导出客户端配置。
 
 - **安装**　自动识别 AMD64 / ARM64，补齐依赖，验证上游正式版清单签名与核心包 SHA256，生成 256 位随机密码，配置 systemd 自启。
-- **连接**　支持 IPv4 / IPv6 入口、NAT 端口映射和多设备，按需生成 Yamabiko TOML、Mihomo YAML 或节点片段。
+- **连接**　支持 IPv4 / IPv6 入口、NAT 端口映射和多设备，按需生成 Desk 导入链接、Yamabiko TOML、Mihomo YAML 或节点片段。
 - **维护**　更新核心时保留密码和配置，启动失败尝试回滚。卸载后检查端口、隧道路由及防火墙状态。
 
 无需 Docker、域名或证书。
@@ -45,6 +45,12 @@ apt-get update && apt-get install -y curl ca-certificates
 
 **LXC / OpenVZ**　需开放 `/dev/net/tun` 并支持 systemd 的命名空间与控制组限制。若启动报 `226/NAMESPACE` 或 `219/CGROUP`，请联系宿主机管理员核对容器权限。脚本不会自动关闭加固。
 
+### 安装提示已有 tsubasa.service
+
+用新版脚本重新执行 `bash tsubasa-manager.sh install`。核对核心路径和状态，输入 `y` 或 `Y` 同意迁移，回车取消。脚本先下载并校验新核心，再停止旧服务、备份服务文件和自启链接。旧程序与配置保留，安装后请用新密码重新导入客户端。
+
+只想停服可执行 `bash tsubasa-manager.sh force-stop`。停服会保留服务文件，无法单独解决路径冲突。
+
 ## 安装时怎么填
 
 普通 VPS 可沿用默认端口。请在主机防火墙和云安全组放行对应的 **UDP** 流量。
@@ -74,6 +80,12 @@ apt-get update && apt-get install -y curl ca-certificates
 应用 → Mihomo 或 v2rayN（可选）→ Yamabiko → Tsubasa 服务端
                                 本机 SOCKS5     公网 UDP
 ```
+
+### Windows 快速接入 · Tsubasa Desk 预览版
+
+已安装配套 GUI 时，运行 `ts link` 或选菜单 **7**，按提示选择入口、填写节点名。将整行 `tsubasa://` 链接粘贴到 Desk 的「导入链接」，选择官方 `yamabiko.exe` 后启动节点。随后可复制本机 SOCKS5 地址或 Mihomo 节点。无需再手动保存 TOML。
+
+**链接含密码，请勿公开。** 首次交互安装也会显示默认链接。未使用 Desk 时，按以下步骤手动配置。
 
 ### 1. 保存客户端配置
 
@@ -154,6 +166,8 @@ curl --max-time 15 --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
 | 5 | `ts uninstall` | 全量卸载并检查残留 |
 | 6 → 1 | `ts mihomo 10880` | 生成独立 YAML |
 | 6 → 2 | `ts node 10880` | 只生成 SOCKS5 节点片段 |
+| 7 | `ts link` | 导出 Tsubasa Desk 链接，包含连接密码、本地端口和设备编号 |
+| 8 | `ts force-stop` | 停止服务，30 秒后仍未停止则强制终止，保留配置和自启设置 |
 | — | `ts harden` | 确认后预检核心配置和新版服务定义，通过后迁移并重启 |
 | — | `ts rotate-key` | 轮换共享密码，确认后重启，所有旧 TOML 失效 |
 
@@ -161,7 +175,7 @@ curl --max-time 15 --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
 
 **添加设备**　运行 `ts export`，选择 **2 添加设备**，沿用安装时的公网入口，输入未占用的编号（2–254）。例如第一台用 `2`，第二台用 `3`。旧版没有入口记录时按提示重新填写。旧版未记录的其他设备需自行核对。导出不会修改密码或重启服务。
 
-**共享密码**　设备编号仅用于区分隧道地址。请只向可信设备分发 TOML，所有设备共用一个密码，无法按编号撤销权限。若 TOML 泄露，运行 `ts rotate-key` 并输入 `ROTATE`，然后为所有可信设备重新导出。
+**共享密码**　设备编号仅用于区分隧道地址。请只向可信设备分发 TOML，所有设备共用一个密码，无法按编号撤销权限。若链接或 TOML 泄露，运行 `ts rotate-key` 并输入 `ROTATE`，然后为所有可信设备重新导出。
 
 <details>
 <summary>服务管理、默认设置和安装路径</summary>
