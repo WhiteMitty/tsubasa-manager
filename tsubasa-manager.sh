@@ -164,7 +164,8 @@ def digest(path):
 
 def save(path, text, mode=0o600, exclusive=False):
     # Write on the same filesystem before atomic replacement.
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+    prefix = '.ts-write-' if path.parent == ROOT else None
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=prefix, delete=False) as f:
         temp = Path(f.name)
         try:
             f.write(text.encode())
@@ -672,7 +673,29 @@ def stop():
     require(out('systemctl','show','-p','MainPID','--value',SERVICE)=='0' and not active(),
             '服务未停止，保留所有安装文件。')
 
+def clear_staging():
+    # Only interrupted work in the private instance directory, never arbitrary trees.
+    allowed = {'stage': {'sums','signature','author.der','release.tar.gz','new','old'},
+               'verify': {SERVICE}}
+    for path in ROOT.iterdir():
+        if path.is_symlink() or path.is_mount():
+            continue
+        if re.fullmatch(r'\.ts-write-[a-z0-9_]{8}', path.name) and path.is_file():
+            path.unlink()
+            continue
+        match = re.fullmatch(r'\.(stage|verify)-[a-z0-9_]{8}',path.name)
+        if not match or not path.is_dir():
+            continue
+        for child in path.iterdir():
+            if child.name in allowed[match[1]] and not child.is_symlink() and child.is_file():
+                child.unlink()
+        if not any(path.iterdir()):
+            path.rmdir()
+
 def remove(state):
+    for path in (ENV,CONF,CORE,MANAGER):
+        require(not os.path.lexists(path) or (not path.is_symlink() and path.is_file()),
+                f'托管路径异常，未删除：{path}')
     if os.path.lexists(ENABLED):
         require(points_to(ENABLED, UNIT), '自启链接指向其他服务，未修改。')
     if os.path.lexists(UNIT):
@@ -695,19 +718,19 @@ def remove(state):
                 SHORT.unlink()
             elif os.path.lexists(SHORT):
                 info(f'快捷命令已被替换，保留 {SHORT}。')
-        if managed_script(state):
-            MANAGER.unlink()
-        elif os.path.lexists(MANAGER):
-            info(f'保留已变更的管理脚本 {MANAGER}。')
-    for path in [ENV,CONF,CORE]:
+        MANAGER.unlink(missing_ok=True)
+    for path in (ENV,CONF,CORE):
         path.unlink(missing_ok=True)
+    clear_staging()
     STATE.unlink(missing_ok=True)
-    try:
+    remaining = list(ROOT.iterdir())
+    if remaining:
+        for path in remaining:
+            info(f'未清理非托管路径 {str(path)!r}。')
+    else:
         ROOT.rmdir()
-    except OSError:
-        info(f'保留含额外文件的目录 {ROOT}，请自行检查。')
     clean = net_report(state)
-    return clean and not ROOT.exists()
+    return clean and not os.path.lexists(ROOT)
 
 def server_text(listen):
     return f'''mode = "server"
@@ -740,7 +763,8 @@ def install():
         stage = Path(tmp)
         new = download(stage,tag)
         state = dict(owner=MARK,version=tag,port=listen,endpoint=endpoint,devices=[endpoint[3]],
-                     sha256=digest(new),unit_sha256=hashlib.sha256(UNIT_TEXT.encode()).hexdigest(),**snapshot())
+                     sha256=digest(new),
+                     unit_sha256=hashlib.sha256(UNIT_TEXT.encode()).hexdigest(),**snapshot())
         guard_new()
         ROOT.mkdir(mode=0o700)
         try:
@@ -773,21 +797,25 @@ def install():
             show_yaml(endpoint[2], snippet=style == '2')
 
 def restart_change(state, apply, restore):
+    restart_attempted = False
     try:
         apply()
+        restart_attempted = True
         ctl('restart',SERVICE)
         health(state['port'])
     except BaseException as original:
-        startup_hint()
+        if restart_attempted:
+            startup_hint()
         info(f'变更失败（{original or "操作中断"}），正在恢复。')
         try:
             restore()
-            ctl('reset-failed',SERVICE,check=False,quiet=True)
-            ctl('restart',SERVICE)
-            health(state['port'])
+            if restart_attempted:
+                ctl('reset-failed',SERVICE,check=False,quiet=True)
+                ctl('restart',SERVICE)
+                health(state['port'])
         except BaseException as recovery:
             raise RuntimeError(f'原错误：{original!r}；恢复失败：{recovery!r}，请立即检查服务。') from original
-        info('原配置已恢复监听。')
+        info('原配置已恢复监听。' if restart_attempted else '已恢复原文件，未重启服务。')
         raise
 
 def maintain(state, action):
@@ -815,10 +843,14 @@ def maintain(state, action):
         if ask('应用新版权限限制并重启服务？[y/N]：').lower() != 'y':
             info('已取消。')
             return
+        preflight(CORE, password())
+        with tempfile.TemporaryDirectory(prefix='.verify-',dir=ROOT) as tmp:
+            candidate = Path(tmp) / SERVICE
+            save(candidate, UNIT_TEXT, 0o644)
+            cmd('systemd-analyze','verify',candidate)
+        require(known_unit(state) and service_origin(), '预检期间服务定义已变化，取消加固。')
         def change(text, record):
             save(UNIT, text, 0o644)
-            if text == UNIT_TEXT:
-                cmd('systemd-analyze','verify',UNIT)
             ctl('daemon-reload')
             save(STATE,json.dumps(record))
         updated = dict(state,unit_sha256=hashlib.sha256(UNIT_TEXT.encode()).hexdigest())
@@ -856,39 +888,50 @@ def update(state):
         restart_change(state, switch, restore)
     info(f'已更新到 {tag}。')
 
-def download_copy(state):
-    # Only offer a verified copy. Never search unrelated directories.
+def download_copies(state):
+    # Only the recorded download and the currently invoked script are candidates.
     saved = state.get('download_path')
     candidates = [Path(saved)] if isinstance(saved, str) else []
     candidates.append(SCRIPT)
-    for candidate in dict.fromkeys(candidates):
+    copies = {}
+    for path in dict.fromkeys(candidates):
         try:
-            if (candidate.is_absolute() and candidate.name == MANAGER.name
-                    and candidate != MANAGER and not candidate.is_symlink()
-                    and candidate.is_file() and candidate.resolve() != MANAGER
-                    and digest(candidate) == state.get('manager_sha256')):
-                return candidate
+            if not path.is_absolute() or path.name != MANAGER.name or path.is_symlink():
+                continue
+            path = path.resolve(strict=True)
+            if path == MANAGER or not path.is_file():
+                continue
+            stat = path.stat()
+            if digest(path) == state.get('manager_sha256'):
+                copies[path] = (stat.st_dev, stat.st_ino)
         except (OSError, ValueError, RuntimeError):
             continue
-    return None
+    return copies
 
 def uninstall(state):
-    info(f'将停止并删除 {SERVICE}、自启链接、核心、密码、配置及本工具安装的管理脚本和快捷命令。')
-    if ask('确认永久删除，请输入 DELETE：')!='DELETE':
+    copies = download_copies(state)
+    info('将永久删除服务、自启项、托管脚本、安装记录、密码及核心和配置（含手动修改）。')
+    for path in copies:
+        info(f'一并删除下载副本 {str(path)!r}')
+    if ask('确认全量卸载？[y/N]：').lower() != 'y':
         info('已取消。')
         return
-    copy = download_copy(state)
-    delete_copy = copy and ask(f'同时删除下载副本 {str(copy)!r}？[y/N]：').lower() == 'y'
     clean = remove(state)
-    if delete_copy:
-        if copy == download_copy(state):
-            copy.unlink()
-            info('已删除下载副本。')
-        else:
-            info('下载副本已变化，未删除。')
-    info('已移除服务。请撤销自行添加的安全组规则和端口映射。')
-    require(clean,'仍有差异需要检查，详情见上方。')
-    info('托管文件清理完成。保留系统共享依赖及历史日志。')
+    verified = download_copies(state)
+    for path, identity in copies.items():
+        if not os.path.lexists(path):
+            continue
+        if verified.get(path) != identity:
+            info(f'下载副本已变化，保留 {str(path)!r}。')
+            clean = False
+            continue
+        try:
+            path.unlink()
+        except OSError as exc:
+            info(f'下载副本删除失败：{exc}')
+            clean = False
+    require(clean,'服务已移除，仍有残留或检查未通过，请查看上方提示。')
+    info('卸载完成。请撤销自行添加的云安全组规则和端口映射。')
 
 def menu():
     heading('Tsubasa Manager  ·  Debian 12 / 13')
@@ -902,7 +945,7 @@ def menu():
     info('  ──────────────────────────────')
     first = '刷新管理脚本' if STATE.is_file() else '安装 Tsubasa'
     for key, label in [('1',first), ('2','导出客户端配置'),
-                       ('3','更新核心'), ('4','查看状态'), ('5','卸载并清理'),
+                       ('3','更新核心'), ('4','查看状态'), ('5','全量卸载'),
                        ('6','Mihomo 配置 / 节点'), ('0','退出')]:
         info(f'  {accent(key, "31" if key == "5" else "36")}   {label}')
     actions = {'1':'install','2':'client','3':'update','4':'status','5':'uninstall',
