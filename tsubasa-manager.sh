@@ -8,7 +8,7 @@ run_manager() {
     case "${1:-menu}" in
         help|-h|--help)
             echo '用法  ts [install|setup|export|mihomo [端口]|node [端口]|update|status|harden|rotate-key|uninstall]'
-            echo '首次运行用 bash tsubasa-manager.sh install，已有安装用 setup 刷新管理脚本。'
+            echo '先下载为文件，再运行 bash tsubasa-manager.sh install。已有安装用 setup 刷新脚本。'
             echo 'export 导出 TOML · mihomo 生成独立 YAML · node 生成节点片段（默认 SOCKS5 端口 10880）'
             return ;;
         mihomo|node) ;;
@@ -68,6 +68,7 @@ CONF = ROOT / 'exit.toml'
 ENV = ROOT / 'password.env'
 OLD = [Path('/etc/tsubasa'), Path('/usr/local/bin/tsubasa-tun')]
 RELEASES = 'https://github.com/AFK-in-RL/tsubasa/releases'
+YAMABIKO_LATEST = 'https://github.com/AFK-in-RL/yamabiko/releases/latest'
 NETWORK = ipaddress.ip_network('10.9.0.0/24')
 MARK = 'WhiteMitty/tsubasa-manager:1'
 SCRIPT = Path(sys.argv[1]).absolute()
@@ -416,7 +417,9 @@ def show(endpoint, paired=False, hint=True):
     key = password()
     heading('Yamabiko · 含密码，请勿分享')
     emit_config('yamabiko.toml', render(key,endpoint))
-    info(r'Windows 运行  .\yamabiko.exe -config .\yamabiko.toml')
+    info(f'客户端下载  {YAMABIKO_LATEST}  ·  按客户端系统和架构选包')
+    info(r'Windows 示例    .\yamabiko.exe -config .\yamabiko.toml')
+    info('Linux / macOS   ./yamabiko -config ./yamabiko.toml')
     info(f'保持运行  ·  本地 SOCKS5  127.0.0.1:{endpoint[2]}')
     if paired:
         heading('Mihomo · 与 Yamabiko 在同一台设备运行')

@@ -30,9 +30,11 @@ wget -O tsubasa-manager.sh https://raw.githubusercontent.com/WhiteMitty/tsubasa-
 apt-get update && apt-get install -y curl ca-certificates
 ```
 
-已下载脚本可直接运行 `bash tsubasa-manager.sh install`。已有本工具管理的实例时，重复执行安装命令只刷新管理脚本和快捷命令。更新服务端核心请用 `ts update`。新装默认限制 systemd 服务权限，旧版刷新后可运行 `ts harden`，确认后重启生效。
+请先把脚本保存到本地文件，再运行 `bash tsubasa-manager.sh install`。不支持 `curl … | bash` 或进程替换。上面的两条命令已包含保存步骤。
 
-### 系统要求
+已有安装时，重复执行只刷新管理脚本和快捷命令。更新核心用 `ts update`。新装默认启用 systemd 加固，旧版可运行 `ts harden`，确认后重启生效。
+
+### 服务端系统要求
 
 | 项目 | 要求 |
 | --- | --- |
@@ -85,19 +87,38 @@ apt-get update && apt-get install -y curl ca-certificates
 
 > **请妥善保管 TOML。** 其中含服务端密码，请勿上传至公开仓库。Windows 记事本另存时选择「所有文件」和 UTF-8，避免文件名末尾多出 `.txt`。
 
-### 2. 启动 Yamabiko（Windows）
+### 2. 下载并启动 Yamabiko
 
-下载并解压 [Yamabiko Windows 版](https://github.com/AFK-in-RL/yamabiko/releases/latest)，将 `yamabiko.toml` 放到 `yamabiko.exe` 旁。在该目录打开 PowerShell。
+打开 [Yamabiko 最新正式版](https://github.com/AFK-in-RL/yamabiko/releases/latest)，在 **Assets** 中按客户端的操作系统和处理器架构选择安装包。下文使用命令行版，将 `yamabiko.toml` 放在解压后的可执行文件旁。
+
+**以 Windows 为例**，在 `yamabiko.exe` 所在目录打开 PowerShell。
 
 ```powershell
 .\yamabiko.exe -config .\yamabiko.toml
 ```
 
-保持窗口运行，另开一个 PowerShell 测试出口。应返回 VPS 出口 IP。
+保持窗口运行，另开一个 PowerShell 测试出口。应返回 VPS 的出口 IP。
 
 ```powershell
-curl.exe --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
+curl.exe --max-time 15 --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
 ```
+
+<details>
+<summary>Linux / macOS 命令行示例</summary>
+
+在发布页选择对应架构的命令行包，Linux 文件名含 `linux`，macOS 文件名含 `darwin`。在 `yamabiko` 所在目录启动客户端。
+
+```bash
+./yamabiko -config ./yamabiko.toml
+```
+
+保持进程运行，在另一个终端测试出口。
+
+```bash
+curl --max-time 15 --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
+```
+
+</details>
 
 ### 3. 接入 Mihomo 或 v2rayN
 
@@ -140,7 +161,7 @@ curl.exe --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
 
 **添加设备**　运行 `ts export`，选择 **2 添加设备**，沿用安装时的公网入口，输入未占用的编号（2–254）。例如第一台用 `2`，第二台用 `3`。旧版没有入口记录时按提示重新填写。旧版未记录的其他设备需自行核对。导出不会修改密码或重启服务。
 
-**共享密码**　设备编号仅用于区分隧道地址。所有设备共用一个密码，无法按编号撤销权限。若 TOML 泄露，运行 `ts rotate-key` 并输入 `ROTATE`，然后为所有可信设备重新导出。
+**共享密码**　设备编号仅用于区分隧道地址。请只向可信设备分发 TOML，所有设备共用一个密码，无法按编号撤销权限。若 TOML 泄露，运行 `ts rotate-key` 并输入 `ROTATE`，然后为所有可信设备重新导出。
 
 <details>
 <summary>服务管理、默认设置和安装路径</summary>
