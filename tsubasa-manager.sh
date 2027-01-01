@@ -7,11 +7,24 @@ run_manager() {
     local source_file="${BASH_SOURCE[0]:-}"
     case "${1:-menu}" in
         help|-h|--help)
-            echo '用法  ts [install|setup|export|link|mihomo [端口]|node [端口]|update|status|force-stop|harden|rotate-key|uninstall]'
-            echo '先下载为文件，再运行 bash tsubasa-manager.sh install。已有安装用 setup 刷新脚本。'
-            echo 'force-stop 停止已识别的 Tsubasa 服务，超时后强制终止，保留文件。'
-            echo 'link 生成 Tsubasa Desk 导入链接（含密码）'
-            echo 'export 导出 TOML · mihomo 生成独立 YAML · node 生成节点片段（默认 SOCKS5 端口 10880）'
+            cat <<'HELP'
+Tsubasa Manager  v0.2.1    输入 ts 打开菜单
+
+  首次安装    bash tsubasa-manager.sh install
+  刷新脚本    bash tsubasa-manager.sh setup
+
+  ts status       查看版本、入口和监听状态
+  ts export       显示链接、TOML 和 YAML，重定向时仅输出 TOML
+  ts link         仅显示 Desk 导入链接（含密码）
+  ts mihomo       独立 YAML     示例  ts mihomo 10880 "东京 01"
+  ts node         节点片段      示例  ts node 10880 "东京 01"
+
+  ts update       更新核心
+  ts harden       更新服务权限设置
+  ts rotate-key   更换共享密码，旧配置随即失效
+  ts force-stop   停止服务，超时后强制终止
+  ts uninstall    全量卸载，确认后删除密码和配置
+HELP
             return ;;
         mihomo|node) ;;
         *)
@@ -55,6 +68,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess as sp
 import sys
 import tarfile
@@ -63,6 +77,7 @@ import time
 import tomllib
 from urllib.parse import quote, urlencode
 
+LOCK_FILE = Path('/run/tsubasa-manager.lock')
 ROOT = Path('/opt/tsubasa-manager')
 SERVICE = 'tsubasa.service'
 UNIT = Path('/etc/systemd/system') / SERVICE
@@ -128,7 +143,7 @@ def choose(prompt, options, default=None):
         value = ask(prompt).lower() or default
         if value and value in options:
             return value
-        info('可选项  ' + ' / '.join(options))
+        info('请输入以下编号  ' + ' / '.join(options))
 
 def require(ok, msg):
     if not ok:
@@ -293,7 +308,7 @@ def select_endpoint(listen, saved=None, used=()):
     if saved:
         host, external, local, device = saved
         heading('安装时的客户端参数')
-        info(f'  入口  {host}:{external}  ·  SOCKS5  {local}  ·  设备  {device}')
+        info(f'  入口 {host}:{external}  ·  SOCKS5 {local}  ·  隧道 10.9.0.{device}')
         choice = choose('1 沿用  /  2 添加设备  /  3 重新填写 [1]：', ('1','2','3'), '1')
         if choice == '1':
             return saved
@@ -301,23 +316,24 @@ def select_endpoint(listen, saved=None, used=()):
             local = port('新设备 SOCKS5 端口', local)
             return host, external, local, device_number(set(used) | {device})
 
-    heading('公网入口 · 正在探测 IPv4 / IPv6')
+    heading('公网入口  ·  正在通过 ipify 探测 IPv4 / IPv6')
     options = {}
-    for family, site in [('4','api'), ('6','api6')]:
+    for code, family, site in [('1','4','api'), ('2','6','api6')]:
         p = cmd('curl','-q','-'+family,'-fsS','--max-time','5','--noproxy','*',
                 f'https://{site}.ipify.org', check=False, quiet=True)
         try:
             if not p.returncode and str(ipaddress.ip_address(p.stdout.strip()).version) == family:
-                options[family] = address(p.stdout)
+                options[code] = address(p.stdout)
         except ValueError:
             pass
-    info('请与 VPS 面板核对 ipify 出口地址。' if options else '未探测到公网地址，请手动填写。')
-    for code, val in options.items():
-        info(f'  {code}  IPv{code}    {val}')
-    info('  m  手动输入 IP')
-    default = next(iter(options), 'm')
-    choice = choose(f'入口 [{default}]：', [*options, 'm'], default)
-    if choice == 'm':
+    info('请与 VPS 面板核对，出口 IP 不符时选 3。' if options else '未探测到公网 IP，请手动输入。')
+    if options:
+        for code, label in [('1','IPv4'),('2','IPv6')]:
+            info(f"  {code}  {label}    {options.get(code, '未检测到')}")
+        info('  3  手动输入 IP')
+    default = next(iter(options), '3')
+    choice = choose(f'公网入口 [{default}]：', [*options, '3'], default) if options else '3'
+    if choice == '3':
         while True:
             try:
                 host = address(ask('IPv4 或 IPv6（不含端口）：'))
@@ -343,10 +359,11 @@ def device_list(numbers):
 
 def device_number(exclude=()):
     require(len(exclude) < 253, '设备编号已全部登记，请选择重新填写以复用已有编号。')
+    default = str(next(n for n in range(2,255) if n not in exclude))
+    if exclude:
+        info('已登记编号  ' + device_list(exclude))
     while True:
-        default = '2' if not exclude else ''
-        suffix = ' [2]' if default else '（已登记 ' + device_list(exclude) + '）'
-        device = ask(f'设备编号 2–254，同时在线请勿重复{suffix}：') or default
+        device = ask(f'隧道设备编号 2–254，同时在线请勿重复 [{default}]：') or default
         if re.fullmatch('[1-9][0-9]{0,2}', device) and 2 <= int(device) <= 254 and int(device) not in exclude:
             return int(device)
         info('请输入 2 到 254 之间未使用的编号。')
@@ -366,6 +383,20 @@ enabled = true
 [obfs]
 enabled = true'''
 
+def valid_name(name):
+    return (isinstance(name,str) and 1 <= len(name) <= 48 and name == name.strip()
+            and name.isprintable() and ',' not in name
+            and name.upper() not in {'DIRECT','REJECT','REJECT-DROP','PASS','COMPATIBLE','GLOBAL'})
+
+def node_name(default='Tsubasa'):
+    if not valid_name(default):
+        default = 'Tsubasa'
+    while True:
+        name = ask(f'节点名称 [{default}]：') or default
+        if valid_name(name):
+            return name
+        info('请用 1–48 个可见字符，避开英文逗号和 DIRECT、REJECT 等保留名称。')
+
 def share_link(key, endpoint, name='Tsubasa'):
     host, external, local, device = endpoint
     require(re.fullmatch('[a-f0-9]{64}',key), '密码格式异常，未输出。')
@@ -374,11 +405,13 @@ def share_link(key, endpoint, name='Tsubasa'):
     return f'tsubasa://{key}@{host}:{external}?{query}#{quote(name, safe="")}'
 
 def show_link(link):
-    info('Tsubasa Desk  ·  复制整行到「导入链接」，内含密码，请勿分享。')
-    print(link, flush=True)
+    emit_config('Tsubasa Desk  ·  复制整行导入，含密码请勿公开', link)
 
-def mihomo(local, mixed=None):
-    node = f"""  - name: Tsubasa
+def mihomo(local, mixed=None, name='Tsubasa'):
+    require(valid_name(name), '节点名无效，请检查长度、英文逗号和保留名称。')
+    label = json.dumps(name,ensure_ascii=False)
+    rule = json.dumps('MATCH,'+name,ensure_ascii=False)
+    node = f"""  - name: {label}
     type: socks5
     server: 127.0.0.1
     port: {local}
@@ -395,54 +428,77 @@ proxies:
 {node}
 
 rules:
-  - MATCH,Tsubasa"""
+  - {rule}"""
 
-def emit_config(name, text):
+def emit_config(title, text):
     if sys.stdout.isatty():
-        info(accent(f'┌─ {name} · 复制下方正文'))
+        info('\n' + accent('=' * 52))
+        info(accent('  ' + title))
+        info('-' * 52)
     print(text, flush=True)
     if sys.stdout.isatty():
-        info(accent('└─ 复制到此行之前'))
+        info('-' * 52)
 
-def show_yaml(local, snippet=False, interactive=True):
-    if snippet:
-        info(f'先启动同机 Yamabiko，确认 SOCKS5 监听 127.0.0.1:{local}。')
-        heading('节点片段 · 追加到已有 proxies 列表')
-        emit_config('保留缩进', mihomo(local))
-        info('将 Tsubasa 加入正在使用的策略组，再选中该节点。')
-        return
-    mixed = 7890 if local != 7890 else 7891
+def mixed_port(local, default=None, interactive=True):
+    if type(default) is not int or not 1 <= default <= 65535 or default == local:
+        default = 7890 if local != 7890 else 7891
+    if not interactive:
+        return default
+    while True:
+        value = port('Mihomo 混合端口', default)
+        if value != local:
+            return value
+        info('混合端口不能与 SOCKS5 端口相同。')
+
+def show_yaml(local, snippet=False, interactive=True, name='Tsubasa'):
     if interactive:
-        while True:
-            mixed = port('Mihomo 本地混合端口', mixed)
-            if mixed != local:
-                break
-            info('已被 Yamabiko 使用，请换一个端口。')
-            mixed = 7890 if local != 7890 else 7891
-    info('仅适用于系统代理或应用代理。请关闭 Mihomo TUN，本配置不接管 DNS 或 UDP。')
-    emit_config('mihomo.yaml', mihomo(local, mixed))
+        name = node_name()
+    if snippet:
+        emit_config('Mihomo 节点  ·  追加至 proxies 列表，保留缩进', mihomo(local,name=name))
+        info(f'将「{name}」加入正在使用的策略组。')
+        return
+    mixed = mixed_port(local,interactive=interactive)
+    emit_config('mihomo.yaml  ·  独立配置', mihomo(local,mixed,name))
     info(f'先启动同机 Yamabiko（SOCKS5 {local}），再加载 YAML。')
-    info(f'应用代理填 127.0.0.1:{mixed}，或开启客户端系统代理。')
+    info(f'应用代理 127.0.0.1:{mixed}  ·  请关闭 Mihomo TUN，仅代理 TCP。')
 
 def password():
     m = re.fullmatch(r'TSUBASA_PASSWORD=([a-f0-9]{64})', ENV.read_text().strip())
     require(m, '密码文件格式异常。')
     return m[1]
 
-def show(endpoint, paired=False, hint=True):
+def output_options(endpoint, state, link_only=False):
+    names = state.get('node_names', {})
+    saved = names.get(str(endpoint[3])) if isinstance(names,dict) else None
+    default = saved if valid_name(saved) else 'Tsubasa'
+    if not link_only and not sys.stdout.isatty():
+        return default, None
+    name = node_name(default)
+    ports = state.get('mixed_ports', {})
+    previous = ports.get(str(endpoint[3])) if isinstance(ports,dict) else None
+    return name, None if link_only else mixed_port(endpoint[2], previous)
+
+def show(endpoint, name='Tsubasa', mixed=None):
     key = password()
-    heading('Yamabiko · 含密码，请勿分享')
-    emit_config('yamabiko.toml', render(key,endpoint))
-    info(f'客户端下载  {YAMABIKO_LATEST}  ·  按客户端系统和架构选包')
-    info(r'Windows 示例    .\yamabiko.exe -config .\yamabiko.toml')
-    info('Linux / macOS   ./yamabiko -config ./yamabiko.toml')
-    info(f'保持运行  ·  本地 SOCKS5  127.0.0.1:{endpoint[2]}')
-    if paired:
-        heading('Mihomo · 与 Yamabiko 在同一台设备运行')
-        show_yaml(endpoint[2])
-    elif hint:
-        command = entry() if MANAGER.is_file() else 'bash tsubasa-manager.sh'
-        info(f'单独生成 YAML  ·  {command} mihomo {endpoint[2]}')
+    toml = render(key,endpoint)
+    if not sys.stdout.isatty():
+        print(toml, flush=True)
+        return
+    link = share_link(key,endpoint,name)
+    mixed = mixed_port(endpoint[2], mixed, interactive=False)
+    yaml = mihomo(endpoint[2],mixed,name)
+    heading(f'节点  {name}  ·  隧道 10.9.0.{endpoint[3]}  ·  SOCKS5 127.0.0.1:{endpoint[2]}')
+    info(accent('链接和 TOML 含密码，请勿公开。','33'))
+    info('Desk 复制第 1 段。手动配置复制第 2、3 段，保留缩进，跳过分隔线。')
+    emit_config('1 / 3   Tsubasa Desk  ·  导入链接（复制整行）', link)
+    emit_config('2 / 3   Yamabiko  ·  yamabiko.toml', f'# 节点：{name}\n{toml}')
+    emit_config('3 / 3   Mihomo  ·  mihomo.yaml', yaml)
+    info(accent('=' * 52))
+    heading('手动连接  ·  先启动 Yamabiko，再加载 YAML')
+    info(f'客户端下载  {YAMABIKO_LATEST}')
+    info(r'Windows        .\yamabiko.exe -config .\yamabiko.toml')
+    info('Linux / macOS  ./yamabiko -config ./yamabiko.toml')
+    info(f'Mihomo  127.0.0.1:{mixed}  ·  请关闭 TUN，仅代理 TCP。')
 
 def fetch(url, *options):
     return out('curl','-q','-fsSL','--proto','=https','--proto-redir','=https',
@@ -453,7 +509,7 @@ def latest():
     # Resolve once, then pin both artifacts to that exact release.
     url = fetch(RELEASES+'/latest','-o','/dev/null','-w','%{url_effective}')
     m = re.fullmatch(re.escape(RELEASES)+r'/tag/(v?[0-9]+(?:\.[0-9]+){1,3})/?', url)
-    require(m,'无法验证官方正式版 的目标标签，已停止。')
+    require(m,'无法验证官方正式版的目标标签，已停止。')
     return m[1]
 
 def version(tag):
@@ -575,9 +631,35 @@ def snapshot():
     data = {'forward':Path('/proc/sys/net/ipv4/ip_forward').read_text().strip()}
     rules = out('nft','-s','list','ruleset')
     data['gateway_rules'] = gateway_rules()
-    data['gateway_table'] = 'table ip tsubasa_gw_10_9_0_0_24 {' in rules
+    data['gateway_tables'] = re.findall(r'(?m)^\s*table\s+ip\s+(tsubasa_gw(?:_10_9_0_0_24)?)\s*\{',rules)
+    data['gateway_table'] = 'tsubasa_gw_10_9_0_0_24' in data['gateway_tables']
     data['nft'] = hashlib.sha256(rules.encode()).hexdigest()
     return data
+
+def gateway_tables(data):
+    if 'gateway_tables' in data:
+        return set(data['gateway_tables'])
+    return {'tsubasa_gw_10_9_0_0_24'} if data.get('gateway_table') else set()
+
+def needs_review(state):
+    # Older manager.json files have counts but no migration flag.
+    return bool(state.get('review_gateway') or gateway_tables(state) or state.get('gateway_rules'))
+
+def review_network(state, now=None):
+    if not needs_review(state):
+        return
+    if now is None:
+        reason = '旧服务曾被强制终止' if state.get('forced_stop') else '安装前已有网关规则'
+        info(accent(f'提醒  {reason}，卸载时将单独核对网关和 IPv4 转发。','33'))
+        return
+    info(accent(f"提醒  安装前的网络状态可能包含旧配置，请复核 ip_forward={now['forward']}。",'33'))
+    for table in sorted(gateway_tables(now) & gateway_tables(state)):
+        info(f'  原有网关表仍在，请检查 nft list table ip {table}')
+    count = now.get('gateway_rules')
+    if count and count <= (state.get('gateway_rules') or 0):
+        info(f'  仍有 {count} 条 tsubasa-gw 规则，请检查 iptables -t nat -S POSTROUTING')
+    if count is None and state.get('gateway_rules') is None:
+        info('  无法核对 iptables，请检查旧服务是否有遗留 NAT 规则。')
 
 def net_report(state):
     issues = []
@@ -589,8 +671,12 @@ def net_report(state):
         if out('ss','-Huan','sport = :'+str(state['port'])):
             issues.append('原 UDP 端口仍有进程使用')
         now = snapshot()
-        if now.get('gateway_table') and not state.get('gateway_table'):
-            issues.append('发现隧道网关表 ip tsubasa_gw_10_9_0_0_24，请核实归属')
+        review_network(state, now)
+        for table in sorted(gateway_tables(now) - gateway_tables(state)):
+            if table == 'tsubasa_gw' and 'gateway_tables' not in state:
+                info('提醒：发现旧版网关表 ip tsubasa_gw，缺少安装前记录，请核实归属。')
+            else:
+                issues.append(f'发现新增网关表 ip {table}，请核实归属')
         before, after = state.get('gateway_rules'), now.get('gateway_rules')
         if after is None and before is not None:
             info('提醒：当前无法读取 iptables NAT 规则，请手动复核。')
@@ -598,7 +684,7 @@ def net_report(state):
             info('提醒：发现 tsubasa-gw NAT 规则，缺少安装前记录，请核实归属。')
         elif after and after > before:
             issues.append('新增的 tsubasa-gw NAT 规则仍存在，请用 iptables -t nat -S POSTROUTING 复核')
-        if now['forward'] != state['forward']:
+        if not needs_review(state) and now['forward'] != state['forward']:
             info(f"提醒：ip_forward 与安装前不同（原值 {state['forward']}），请复核。")
         if now['nft'] != state['nft']:
             info('提醒：nftables 规则有变化，请用 nft -s list ruleset 复核。')
@@ -644,9 +730,19 @@ def guard_new(legacy=False):
 
 def service_details():
     # Do not display ExecStart arguments: older deployments may pass a password.
-    fields = 'Id,LoadState,ActiveState,FragmentPath,DropInPaths,NeedDaemonReload,MainPID,ControlPID,ExecStart'
+    hooks = ('ExecCondition','ExecStartPre','ExecStartPost','ExecStop','ExecStopPost')
+    fields = ('Id,LoadState,ActiveState,FragmentPath,DropInPaths,NeedDaemonReload,'
+              'MainPID,ControlPID,ExecStart,' + ','.join(hooks))
     result = ctl('show','--no-pager','--all','--property='+fields,SERVICE,check=False,quiet=True)
-    data = dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
+    data = {}
+    for line in result.stdout.splitlines():
+        key, sep, value = line.partition('=')
+        if not sep:
+            continue
+        require(key not in data, '服务包含多条启动命令或重复属性，请核对 systemctl cat tsubasa。')
+        require(key not in hooks or not value.strip(),
+                '服务含额外的启动或停止命令，无法自动处理。请核对 systemctl cat tsubasa。')
+        data[key] = value
     require(data.get('LoadState') in ('loaded','not-found') and data.get('ActiveState'),
             '无法确认服务状态，请检查 systemctl status tsubasa。')
     return data
@@ -660,14 +756,18 @@ def inspect_unit():
     if data['LoadState'] == 'not-found' and not os.path.lexists(UNIT):
         require(is_stopped(data),'服务文件缺失但进程仍在，拒绝操作。')
         return None, data
-    require(data.get('Id') == SERVICE and data.get('FragmentPath') == str(UNIT)
+    require(data.get('LoadState') == 'loaded' and data.get('Id') == SERVICE
+            and data.get('FragmentPath') == str(UNIT)
             and UNIT.is_file() and not UNIT.is_symlink(),
             f'服务来源不明或不是常规文件，请先查看 systemctl cat {SERVICE}。')
     meta = UNIT.stat()
     require(meta.st_uid == 0 and not meta.st_mode & 0o022, '服务文件属主或写入权限不安全。')
     require(not data.get('DropInPaths') and data.get('NeedDaemonReload') == 'no',
             '存在额外配置或服务定义尚未重载，请先核对 systemctl cat tsubasa。')
-    starts = re.findall(r'\{\s*path=([^;\s]+)\s*;',data.get('ExecStart',''))
+    command = data.get('ExecStart','').strip()
+    require(command.startswith('{') and command.endswith('}') and command.count('{') == 1,
+            '无法确认唯一的启动命令，请核对 systemctl cat tsubasa。')
+    starts = re.findall(r'^\{\s*path=([^;\s]+)\s*;',command)
     require(len(starts)==1 and re.fullmatch(r'/(?:[\w.+-]+/)*tsubasa(?:-tun|-server)?', starts[0]),
             '未识别到直接启动的 Tsubasa 核心，不处理同名服务。请核对 systemctl cat tsubasa。')
     return (meta.st_dev, meta.st_ino, digest(UNIT), starts[0]), data
@@ -694,7 +794,7 @@ def force_stop(identity):
     current, data = inspect_unit()
     require(current == identity and identity, '服务已变化，取消停止。')
     if is_stopped(data):
-        return
+        return False
     info('正在停止服务，最多等待 30 秒…')
     ctl('stop','--no-block',SERVICE)
     if not wait_stopped(30):
@@ -704,6 +804,8 @@ def force_stop(identity):
             info('正常停止超时，仅对 tsubasa.service 发送 SIGKILL。请复核网关和转发规则。')
             ctl('kill','--signal=SIGKILL',SERVICE,check=False)
             require(wait_stopped(10), '服务仍未停止，保留原有文件。请检查 journalctl -u tsubasa -n 50。')
+            return True
+    return False
 
 def stop_command():
     identity, data = inspect_unit()
@@ -717,7 +819,7 @@ def stop_command():
         info('已取消。')
         return
     force_stop(identity)
-    info('服务已停止。要处理旧服务文件冲突，请重新运行新版脚本的 install 命令。')
+    info('服务已停止，配置和自启设置已保留。恢复运行请执行 systemctl start tsubasa。')
 
 def legacy_check():
     require(not os.path.lexists(ROOT), '管理目录已出现，取消迁移。')
@@ -733,7 +835,7 @@ def legacy_check():
 @contextmanager
 def retire_legacy(plan):
     if plan is None:
-        yield
+        yield False
         return
     current, data = legacy_check()
     require(current == plan, '旧服务在确认后已变化，取消迁移。')
@@ -741,10 +843,10 @@ def retire_legacy(plan):
     was_running = not is_stopped(data)
     backup = Path(tempfile.mkdtemp(prefix='.tsubasa-backup-',dir=UNIT.parent))
     moved = []
-    stopped = False
+    stopped = forced = False
     try:
         if identity:
-            force_stop(identity)
+            forced = force_stop(identity)
             stopped = True
         current, data = legacy_check()
         require(current == plan and is_stopped(data),'旧服务发生变化或已重新启动，取消迁移。')
@@ -758,7 +860,7 @@ def retire_legacy(plan):
         info(f'旧服务备份  {backup}')
         ctl('daemon-reload')
         guard_new(legacy=True)
-        yield
+        yield forced
     except BaseException as exc:
         try:
             require(not os.path.lexists(ROOT),'新安装目录仍存在，拒绝覆盖。')
@@ -919,6 +1021,7 @@ def install():
             break
         info(f'UDP {listen} 已占用，请换一个端口。')
     endpoint = select_endpoint(listen)
+    name, mixed = output_options(endpoint,{})
     tag = latest()
     info('官方最新正式版：'+tag)
     if not ROOT.parent.exists():
@@ -927,13 +1030,17 @@ def install():
     with tempfile.TemporaryDirectory(prefix='.tsubasa-',dir=ROOT.parent) as tmp:
         stage = Path(tmp)
         new = download(stage,tag)
-        with retire_legacy(plan):
+        with retire_legacy(plan) as forced:
             if plan:
                 check_network()
                 require(not out('ss','-Huan','sport = :'+str(listen)),f'UDP {listen} 仍被占用，请换端口。')
             state = dict(owner=MARK,version=tag,port=listen,endpoint=endpoint,devices=[endpoint[3]],
+                         node_names={str(endpoint[3]):name},mixed_ports={str(endpoint[3]):mixed},
                          sha256=digest(new),
                          unit_sha256=hashlib.sha256(UNIT_TEXT.encode()).hexdigest(),**snapshot())
+            if forced or needs_review(state):
+                state.update(review_gateway=True, forced_stop=bool(forced))
+                review_network(state)
             if plan is None:
                 guard_new()
             else:
@@ -962,12 +1069,7 @@ def install():
     info(f'本机监听已确认。请检查防火墙和云安全组允许 UDP {endpoint[1]} 到 UDP {listen}。')
     heading(f'安装完成  ·  {tag}')
     info(f'  管理菜单  {entry()}    重新导出  {entry()} export')
-    show(endpoint, hint=False)
-    if sys.stdout.isatty():
-        show_link(share_link(password(), endpoint))
-        style = choose('Mihomo  1 独立 YAML  /  2 节点片段  /  0 跳过 [1]：', ('1','2','0'), '1')
-        if style != '0':
-            show_yaml(endpoint[2], snippet=style == '2')
+    show(endpoint,name,mixed)
 
 def restart_change(state, apply, restore):
     restart_attempted = False
@@ -1083,7 +1185,8 @@ def download_copies(state):
 
 def uninstall(state):
     copies = download_copies(state)
-    info('将永久删除服务、自启项、托管脚本、安装记录、密码及核心和配置（含手动修改）。')
+    heading('全量卸载')
+    info(accent('  永久删除服务、自启项、脚本、核心、密码和托管配置（含手动修改）。','31'))
     for path in copies:
         info(f'一并删除下载副本 {str(path)!r}')
     if ask('确认全量卸载？[y/N]：').lower() != 'y':
@@ -1104,32 +1207,45 @@ def uninstall(state):
             info(f'下载副本删除失败：{exc}')
             clean = False
     require(clean,'服务已移除，仍有残留或检查未通过，请查看上方提示。')
-    info('卸载完成。请撤销自行添加的云安全组规则和端口映射。')
+    info('卸载完成。请撤销自行添加的安全组规则和端口映射。')
 
 def menu():
-    heading('Tsubasa Manager  ·  Debian 12 / 13')
-    if not ROOT.is_symlink() and not STATE.is_symlink() and STATE.is_file():
-        status = accent('运行中', '32') if active() else accent('未运行', '33')
-        info(f'  服务  {status}')
-        if SCRIPT in (MANAGER,SHORT):
-            info(f'  {entry()} status  ·  {entry()} export  ·  {entry()} update')
+    managed = not ROOT.is_symlink() and not STATE.is_symlink() and STATE.is_file()
+    heading('Tsubasa Manager  v0.2.1')
+    if managed:
+        status = accent('运行中', '32') if active() else accent('已停止或异常', '33')
+        info(f'  服务状态  {status}    选 4 查看详情')
+    elif os.path.lexists(UNIT):
+        info('  发现同名服务，选 1 核对后迁移。')
     else:
-        info('  已有同名服务，选 1 检查并备份迁移' if os.path.lexists(UNIT) else '  未找到托管记录')
-    info('  ──────────────────────────────')
-    first = '刷新管理脚本' if STATE.is_file() else '安装 Tsubasa'
-    for key, label in [('1',first), ('2','导出客户端配置'),
-                       ('3','更新核心'), ('4','查看状态'), ('5','全量卸载'),
-                       ('6','Mihomo 配置 / 节点'), ('7','导出 Desk 链接'),
-                       ('8','强制停止服务'), ('0','退出')]:
-        info(f'  {accent(key, "31" if key == "5" else "36")}   {label}')
+        info('  未找到安装记录，选 1 检查并安装。')
+    first = '刷新管理脚本' if managed else '安装 Tsubasa'
+    groups = [
+        ('服务', [('1',first),('3','更新核心'),('4','查看状态')]),
+        ('客户端', [('2','导出全部配置  ·  链接 / TOML / YAML'),
+                    ('6','Mihomo 配置或节点'),('7','仅导出 Desk 链接')]),
+        ('维护', [('8','停止服务  ·  超时强制停止'),('5','全量卸载')])]
+    for title, items in groups:
+        info(accent(f'\n  {title}  ─────────────────────────'))
+        for key, label in items:
+            color = {'5':'31','8':'33'}.get(key,'36')
+            info(f'  {accent(key,color)}   {label}')
+    info('\n  0   退出\n')
     actions = {'1':'install','2':'client','3':'update','4':'status','5':'uninstall',
                '6':'yaml','7':'link','8':'force-stop','0':'quit'}
-    return actions[choose('选择操作：', actions)]
+    return actions[choose('请选择 [0]：', actions, '0')]
 
 def lock_task(readonly):
-    fd = os.open('/run/systemd/system',os.O_RDONLY|os.O_DIRECTORY)
+    # Keep a stable inode across commands, including uninstall and immediate reinstall.
+    fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
-        fcntl.flock(fd,(fcntl.LOCK_SH if readonly else fcntl.LOCK_EX)|fcntl.LOCK_NB)
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
+                and stat.S_IMODE(st.st_mode) == 0o600, f'管理锁异常，请检查 {LOCK_FILE} 的类型、属主和权限。')
+        try:
+            fcntl.flock(fd,(fcntl.LOCK_SH if readonly else fcntl.LOCK_EX)|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('另一个管理任务正在运行，请稍后重试。') from None
     except BaseException:
         os.close(fd)
         raise
@@ -1138,9 +1254,10 @@ def lock_task(readonly):
 def main(argv):
     action = argv[0] if argv else 'menu'
     if action in ('mihomo','node'):
-        val = argv[1] if len(argv) == 2 else '10880'
-        require(len(argv) <= 2 and valid_port(val), f'用法  {action} [1–65535 的 SOCKS5 端口]')
-        show_yaml(int(val), snippet=action == 'node', interactive=False)
+        val = argv[1] if len(argv) >= 2 else '10880'
+        require(len(argv) <= 3 and valid_port(val), f'用法  {action} [SOCKS5 端口] [节点名]')
+        show_yaml(int(val), snippet=action == 'node', interactive=False,
+                  name=argv[2] if len(argv)==3 else 'Tsubasa')
         return
     require(len(argv)<=1,'每次只接受一个操作。')
     if action == 'menu':
@@ -1185,11 +1302,19 @@ def manage(action):
     elif action in ('harden','rotate-key'):
         maintain(state, action)
     elif action=='status':
-        info(f"安装版本 {state['version']}，配置端口 UDP {state['port']}")
-        info('服务状态  ' + ctl('is-active',SERVICE,check=False).stdout.strip() + '  ·  日志  journalctl -u tsubasa -n 50')
+        heading('服务状态')
+        status = ctl('is-active',SERVICE,check=False).stdout.strip()
+        label = {'active':'运行中','inactive':'已停止','failed':'启动或运行失败',
+                 'activating':'启动中','deactivating':'停止中'}.get(status,status or '未知')
+        info(f"  服务状态  {label}")
+        info(f"  核心版本  {state['version']}")
+        info(f"  监听端口  UDP {state['port']}")
         saved = installation_endpoint(state)
         if saved:
-            info(f'安装时的公网入口  {saved[0]}:{saved[1]}  ·  客户端 SOCKS5  {saved[2]}')
+            info(f'  初始入口  {saved[0]}:{saved[1]}')
+            info(f'  本地代理  127.0.0.1:{saved[2]}  ·  SOCKS5')
+        info('  服务日志  journalctl -u tsubasa -n 50')
+        review_network(state)
         check_files(state)
         require(active(),'服务当前未运行。')
         health(state['port'], wait=False)
@@ -1202,8 +1327,6 @@ def manage(action):
         check_files(state)
         if not active():
             info('服务未运行，可导出配置，启动服务后才能连接。')
-        paired = (action == 'client' and sys.stdout.isatty() and
-                  choose('1 TOML + Mihomo YAML  /  2 仅 TOML [1]：', ('1','2'), '1') == '1')
         used = devices(state)
         saved = installation_endpoint(state)
         endpoint = select_endpoint(state['port'], saved, used)
@@ -1211,18 +1334,26 @@ def manage(action):
             if ask('此编号已登记。确认给原设备重新导出？[y/N]：').lower() != 'y':
                 info('已取消。')
                 return
+        name, mixed = output_options(endpoint,state,action == 'link')
         if action == 'link':
-            name = ask('节点名称 [Tsubasa]：') or 'Tsubasa'
             link = share_link(password(), endpoint, name)
-        if not saved or endpoint[3] not in used:
-            updated = dict(state, devices=sorted(used | {endpoint[3]}))
-            if not saved:
-                updated['endpoint'] = endpoint
+        names = state.get('node_names', {})
+        names = dict(names) if isinstance(names,dict) else {}
+        names[str(endpoint[3])] = name
+        updated = dict(state, devices=sorted(used | {endpoint[3]}), node_names=names)
+        if not saved:
+            updated['endpoint'] = list(endpoint)
+        if mixed is not None:
+            ports = state.get('mixed_ports', {})
+            ports = dict(ports) if isinstance(ports,dict) else {}
+            ports[str(endpoint[3])] = mixed
+            updated['mixed_ports'] = ports
+        if updated != state:
             save(STATE,json.dumps(updated))
         if action == 'link':
             show_link(link)
         else:
-            show(endpoint, paired)
+            show(endpoint,name,mixed)
     else:
         raise RuntimeError('不支持该操作。')
 
@@ -1234,9 +1365,6 @@ if __name__=='__main__':
         for sig in (signal.SIGTERM,signal.SIGHUP):
             signal.signal(sig,interrupted)
         main(sys.argv[2:])
-    except BlockingIOError:
-        info('另一个管理任务正在运行。')
-        sys.exit(1)
     except KeyboardInterrupt:
         info('已中断，请检查服务状态。')
         sys.exit(130)

@@ -49,6 +49,8 @@ apt-get update && apt-get install -y curl ca-certificates
 
 用新版脚本重新执行 `bash tsubasa-manager.sh install`。核对核心路径和状态，输入 `y` 或 `Y` 同意迁移，回车取消。脚本先下载并校验新核心，再停止旧服务、备份服务文件和自启链接。旧程序与配置保留，安装后请用新密码重新导入客户端。
 
+多条启动命令、额外启动条件或启停钩子会阻止自动迁移和强制停服。请在 VPS 上用 `systemctl cat tsubasa` 核对定义，输出可能含密码。
+
 只想停服可执行 `bash tsubasa-manager.sh force-stop`。停服会保留服务文件，无法单独解决路径冲突。
 
 ## 安装时怎么填
@@ -58,10 +60,11 @@ apt-get update && apt-get install -y curl ca-certificates
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | 服务端监听端口 | `15300/UDP` | VPS 实际监听的端口 |
-| 公网入口 | 优先 IPv4 | `4` 选 IPv4，`6` 选 IPv6，`m` 手填 IP |
+| 公网入口 | 优先 IPv4 | `1` IPv4，`2` IPv6，`3` 手填 IP。探测失败时直接手填 |
 | 公网 UDP 端口 | 与监听端口相同 | NAT 主机填服务商映射的外部端口 |
 | Yamabiko SOCKS5 | `127.0.0.1:10880` | 仅在客户端使用 |
 | 设备编号 | `2` | 对应 `10.9.0.2/24`，同时在线的设备使用不同编号 |
+| 节点名称 | `Tsubasa` | 支持中文和国旗，如 `🇯🇵 东京 01`。按设备编号记住名称 |
 | Mihomo 混合端口 | `127.0.0.1:7890` | 生成独立 YAML 时设置，不能与 SOCKS5 端口相同 |
 
 **双栈入口**　脚本通过 ipify 探测出口 IP，请与 VPS 面板核对。手填时只输入 IP，脚本会处理 IPv6 方括号。入口地址族不决定访问网站时的出口地址族。
@@ -85,17 +88,17 @@ apt-get update && apt-get install -y curl ca-certificates
 
 已安装配套 GUI 时，运行 `ts link` 或选菜单 **7**，按提示选择入口、填写节点名。将整行 `tsubasa://` 链接粘贴到 Desk 的「导入链接」，选择官方 `yamabiko.exe` 后启动节点。随后可复制本机 SOCKS5 地址或 Mihomo 节点。无需再手动保存 TOML。
 
-**链接含密码，请勿公开。** 首次交互安装也会显示默认链接。未使用 Desk 时，按以下步骤手动配置。
+**链接含密码，请勿公开。** 首次安装会直接显示单节点导入链接，后续变更需重新导入。未使用 Desk 时，按以下步骤手动配置。
 
 ### 1. 保存客户端配置
 
-安装完成后先输出 TOML，再选择 **1** 生成独立 YAML、**2** 生成节点片段或 **0** 跳过。每段只复制两条边界线之间的正文，保留缩进。
+首次安装或执行 `ts export` 时，终端依次显示 **① Desk 导入链接、② Yamabiko TOML、③ Mihomo YAML**。只复制各段虚线之间的正文，保留缩进。已有分流规则时可用 `ts node 10880 "东京 01"` 单独生成节点片段。
 
 | 输出 | 从哪里开始 | 复制到哪里 | 保存方式 |
 | --- | --- | --- | --- |
-| Yamabiko | `password =` | `[obfs]` 下的 `enabled = true` | 保存为 `yamabiko.toml` |
-| Mihomo 独立配置 | `mixed-port:` | `- MATCH,Tsubasa` | 另存为 `mihomo.yaml` |
-| Mihomo 节点 | `- name: Tsubasa` | `udp: false` | 追加到已有 YAML 的 `proxies:` 列表 |
+| Yamabiko | `# 节点` 或 `password =` | `[obfs]` 下的 `enabled = true` | 保存为 `yamabiko.toml` |
+| Mihomo 独立配置 | `mixed-port:` | `rules:` 下的 `MATCH` 规则行 | 另存为 `mihomo.yaml` |
+| Mihomo 节点 | `- name:` | `udp: false` | 追加到已有 YAML 的 `proxies:` 列表 |
 
 > **请妥善保管 TOML。** 其中含服务端密码，请勿上传至公开仓库。Windows 记事本另存时选择「所有文件」和 UTF-8，避免文件名末尾多出 `.txt`。
 
@@ -139,10 +142,10 @@ curl --max-time 15 --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
 **Mihomo** 通过本机 SOCKS5 连接 Yamabiko。两者需在同一台设备上运行，单独导入 YAML 无法连接 Tsubasa。
 
 - **新配置**　导入并启用 `mihomo.yaml`，开启系统代理，或将应用的 HTTP 代理设为 `127.0.0.1:7890`。独立配置将进入 Mihomo 的 TCP 流量交给 Yamabiko。
-- **已有分流**　运行 `ts node 10880`，将输出追加到原有 `proxies:` 列表下，再将 `Tsubasa` 加入所用策略组并选中。不要重复添加顶层 `proxies:`。
+- **已有分流**　运行 `ts node 10880`，将输出追加到原有 `proxies:` 列表下，再将节点名（默认 `Tsubasa`）加入所用策略组并选中。不要重复添加顶层 `proxies:`。
 
 ```yaml
-  - name: Tsubasa
+  - name: "Tsubasa"
     type: socks5
     server: 127.0.0.1
     port: 10880
@@ -160,7 +163,7 @@ curl --max-time 15 --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
 | 菜单 | 命令 | 用途 |
 | --- | --- | --- |
 | 1 | `bash tsubasa-manager.sh install` | 首次安装，或从新下载的脚本刷新管理工具 |
-| 2 | `ts export` | 导出 TOML，菜单还可配套生成 YAML |
+| 2 | `ts export` | 一次显示链接、TOML 和 YAML，重定向时仅输出 TOML |
 | 3 | `ts update` | 下载并校验正式版后再切换核心 |
 | 4 | `ts status` | 查看版本、端口、服务状态并检查监听 |
 | 5 | `ts uninstall` | 全量卸载并检查残留 |
@@ -170,6 +173,8 @@ curl --max-time 15 --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
 | 8 | `ts force-stop` | 停止服务，30 秒后仍未停止则强制终止，保留配置和自启设置 |
 | — | `ts harden` | 确认后预检核心配置和新版服务定义，通过后迁移并重启 |
 | — | `ts rotate-key` | 轮换共享密码，确认后重启，所有旧 TOML 失效 |
+
+`ts mihomo` 和 `ts node` 可在端口后指定名称，例如 `ts mihomo 10880 "🇯🇵 东京 01"`。
 
 **重新导出**　`ts export` 可沿用首次安装时的参数，也可选择重新填写。停服时也能导出。后续导出保留初始参数，并登记用过的设备编号。
 
@@ -204,6 +209,7 @@ curl --max-time 15 --proxy socks5h://127.0.0.1:10880 https://api64.ipify.org
 
 ## 网络与更新
 
+- 迁移时若强制终止旧服务，或发现已有网关规则，`ts status` 会提示复核。卸载时即使规则数量未变，也会提示仍存在的旧网关表、NAT 规则及 IPv4 转发状态。
 - `firewall = false` 关闭上游主机防火墙管理及相关限速功能。启用 `gateway` 后，核心仍可能开启 IPv4 转发并添加 NAT、转发规则。异常退出后请核对残留。
 - `ts update` 验证签名和哈希，再用新核心执行 `-check`。拒绝降级与跨协议代际自动更新。预检失败时原服务保持运行，终端会显示精简的错误原因。
 - 自行修改服务文件后仍可查看状态、导出配置。更新、迁移和卸载前需先核对并恢复托管的服务定义。
@@ -219,6 +225,8 @@ ts uninstall
 脚本停止服务，移除自启链接、服务文件、托管的 `ts` 命令、管理脚本、安装记录、密码、核心、配置和可识别的临时文件。**手动改过的核心与配置也会删除，请提前备份。** 核验通过的下载副本会在确认前列出并一并删除。
 
 卸载后检查 UDP 端口、隧道地址、路由、IPv4 转发和 nftables 规则摘要。若可读取 iptables，还会对比本隧道带 `tsubasa-gw` 标记的 NAT 规则数量。仅全局规则摘要或转发参数变化时会提醒复核，不判定为卸载失败。保留共享依赖、历史日志和额外文件，不强制清空防火墙或重置系统转发参数。自行添加的云安全组规则和端口映射请另行撤销。
+
+管理命令通过 `/run/tsubasa-manager.lock` 互斥。这个空文件仅 root 可读写，命令退出即释放锁，文件保留至重启。
 
 ## 上游项目
 
