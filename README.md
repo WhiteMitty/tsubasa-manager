@@ -336,4 +336,4 @@ ts uninstall
 
 本项目为独立的第三方工具，与上游作者无隶属关系，脚本和 Desk 均不内置或重新分发上游程序。两者都用[上游固定公钥](https://github.com/AFK-in-RL/tsubasa/blob/main/internal/update/update.go)验证官方 SHA256 清单的 Ed25519 签名，缺失或验证失败会停止安装或更新。校验范围不含管理脚本和 Desk 本身。请遵守上游许可及非商业使用条款。
 
-- [MIT](LICENSE)
+ [MIT](LICENSE)
