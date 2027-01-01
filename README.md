@@ -1,6 +1,7 @@
 # Tsubasa Manager
 
 在自己的 VPS 上搭建 [Tsubasa](https://github.com/AFK-in-RL/tsubasa)，在电脑上一键连接。本项目包含两部分。
+<br>
 为舒适使用，宜配合其他代理软件使用，例如 v2rayN。
 
 | 组成 | 运行在 | 作用 |
